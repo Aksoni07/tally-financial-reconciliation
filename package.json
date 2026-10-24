@@ -1,0 +1,24 @@
+{
+  "name": "tally-financial-reconciliation",
+  "version": "0.1.0",
+  "description": "Extract TallyPrime P&L and Balance Sheet reports via HTTP/XML, store in PostgreSQL, and validate stored values against live Tally data.",
+  "private": true,
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "migrate": "tsx src/db/migrations/run.ts",
+    "extract": "tsx src/cli/extract.ts",
+    "validate": "tsx src/cli/validate.ts",
+    "test": "node --require tsx/cjs --test tests/tally/parser.test.ts tests/tally/client.test.ts tests/extract/periods.test.ts tests/extract/store.test.ts tests/extract/extract.test.ts tests/cli/args.test.ts tests/validate/compare.test.ts tests/validate/validate.test.ts tests/cli/validate_args.test.ts"
+  },
+  "dependencies": {
+    "dotenv": "^16.0.0",
+    "fast-xml-parser": "^4.5.7",
+    "pg": "^8.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/pg": "^8.0.0",
+    "tsx": "^4.0.0",
+    "typescript": "^5.0.0"
+  }
+}
