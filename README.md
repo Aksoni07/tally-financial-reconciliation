@@ -1,333 +1,278 @@
 # Tally Financial Reconciliation
 
-Extracts Profit & Loss and Balance Sheet reports from TallyPrime via HTTP/XML,
-stores them in PostgreSQL as historical snapshots, and validates stored values
-against live Tally data.
+Extracts Profit & Loss and Balance Sheet reports from **TallyPrime** over its
+HTTP/XML interface, stores them in **PostgreSQL** as point-in-time snapshots,
+and validates those stored figures against live Tally data whenever you need
+to prove nothing has drifted. On top of that it builds a full audit trail:
+Chart of Accounts history, recursive Groups → Subgroups → Ledgers
+exploration, voucher-level drill-down and matching, P&L reconciliation
+against posting vouchers, and read-only group-level assessments — all served
+through a CLI and a web UI.
+
+## Why this is useful
+
+Anyone who pulls financial statements out of Tally for reporting, audit or
+integration purposes runs into the same problem: Tally is the single source
+of truth, but nothing proves the numbers you copied out five minutes ago
+still match what Tally would tell you right now. This project turns that
+into a repeatable, auditable process:
+
+- **Snapshot everything.** Every extraction is stored verbatim (raw request,
+  raw response, parsed amounts) — nothing is overwritten, so you always have
+  a history of what Tally reported and when.
+- **Re-check against live data.** Validation re-sends the exact stored
+  request and classifies every line as a match, mismatch, or structural
+  change, so drift is caught instead of assumed away.
+- **Trace a number back to its vouchers.** Chart of Accounts and voucher
+  extraction let you walk from a P&L line down to the ledgers and individual
+  vouchers behind it, with matching confidence (`MATCHED` / `UNMATCHED` /
+  `AMBIGUOUS`) made explicit rather than hidden.
+- **No silent approximations.** Blank Tally fields are stored as `NULL`,
+  never coerced to zero; amounts are exact `NUMERIC` values, never floats;
+  and the validation logic is conservative by design (see
+  [Validation result classification](#validation-result-classification)).
+
+It is equally useful as a working reconciliation tool against a real Tally
+installation, or as a reference implementation for anyone building their own
+TallyPrime HTTP/XML integration.
+
+## Features
+
+| Area | What it does |
+|------|---------------|
+| **Extraction** | Pulls P&L and Balance Sheet reports for a calendar month or a custom date range, with optional ledger/sub-group detail lines |
+| **Validation** | Re-fetches a stored snapshot's exact request from Tally and classifies every line (match, mismatch, structural change, etc.) |
+| **Chart of Accounts** | Extracts the full Groups → Subgroups → Ledgers hierarchy and links it to report lines and vouchers |
+| **Vouchers** | Extracts every voucher and ledger entry for a period, classifies which ones actually post to the books, and matches them to the Chart of Accounts |
+| **Reconciliation** | Compares stored P&L ledger figures against the posting-voucher sum for the same period, with no live Tally call |
+| **Group assessments** | Read-only PASS / DISCREPANCY / UNAVAILABLE evaluation of report groups against their linked ledger data |
+| **Web UI** | React app covering extraction, validation history, Chart of Accounts exploration, voucher viewer, and reconciliation |
+
+## Tech stack
+
+- **Backend:** Node.js 24+, TypeScript, Express, PostgreSQL (`pg`), `fast-xml-parser`, run via `tsx`
+- **Frontend:** React 19, TypeScript, Vite, Tailwind CSS, TanStack Query
+- **Tests:** Node's built-in test runner (backend, mocked HTTP/DB) and Vitest (frontend)
 
 ## Prerequisites
 
 - Node.js v24+
-- PostgreSQL 16+ running on localhost:5432
-- TallyPrime running with HTTP server enabled on port 9000
+- PostgreSQL 16+
+- TallyPrime, running locally with its HTTP server enabled (default port `9000`) — only needed for live extraction/validation; browsing previously stored data does not require it
 
-## Setup
+## Getting started (fork & run)
 
-### 1. Install dependencies
+### 1. Fork and clone
+
+```bash
+git clone https://github.com/<your-username>/tally-financial-reconciliation.git
+cd tally-financial-reconciliation
+```
+
+### 2. Install dependencies
 
 ```bash
 npm install
+cd frontend && npm install && cd ..
 ```
 
-### 2. Configure environment
-
-Copy `.env.example` to `.env` and fill in your values:
+### 3. Configure environment
 
 ```bash
 cp .env.example .env
+cp frontend/.env.example frontend/.env
 ```
 
-Edit `.env` and set `DB_PASSWORD` to your PostgreSQL password.
-All other defaults match a standard local installation.
+Edit `.env` and set `DB_PASSWORD` to your local PostgreSQL password (and
+`TALLY_HOST`/`TALLY_PORT` if Tally isn't on `localhost:9000`). The frontend's
+`.env` only needs `VITE_API_BASE_URL`, which already defaults to the backend
+API below.
 
-### 3. Create the database
+### 4. Create the database
 
-Run once in psql or pgAdmin:
+Run once in `psql` or pgAdmin:
 
 ```sql
 CREATE DATABASE tally_reconciliation;
 ```
 
-### 4. Apply migrations
+### 5. Apply migrations
 
 ```bash
 npm run migrate
 ```
 
-Expected output (first run):
+Applies every pending `NNN_*.sql` file under `src/db/migrations/` in order,
+each in its own transaction, skipping anything already recorded in
+`schema_migrations`. Safe to re-run. Take a `pg_dump` backup before applying
+migrations against data you care about — manual rollback scripts, where
+present under `src/db/migrations/rollback/`, are never run automatically.
 
-```
-Migration "001_initial_schema" applied successfully.
-```
-
-Safe to re-run — subsequent runs print:
-
-```
-Migration "001_initial_schema" already applied. Nothing to do.
-```
-
-### 5. Verify types
+### 6. Verify the setup
 
 ```bash
-npm run typecheck
+npm run typecheck   # expect no output, no errors
+npm test            # full backend test suite, fully mocked
 ```
 
-Expected: exits with no output and no errors.
+### 7. Run it
 
----
-
-## Extracting reports
-
-### Important — company selection
-
-TallyPrime does not return the active company name inside report XML responses.
-The `--company` value is stored as provided and **cannot be verified against
-what Tally actually returned**. Always ensure the correct company is open in
-TallyPrime before running an extraction.
-
-### Commands
+In one terminal, start the API server:
 
 ```bash
-# Extract both P&L and Balance Sheet for the current calendar month
+npm run api
+```
+
+In a second terminal, start the frontend:
+
+```bash
+cd frontend
+npm run dev
+```
+
+Open `http://localhost:5173`. Before any live extraction or validation,
+make sure the correct company is open in TallyPrime — Tally's HTTP interface
+never confirms which company answered a request.
+
+For a guided, read-only walkthrough of an already-populated database (no
+live Tally call required), see [docs/DEMO_GUIDE.md](docs/DEMO_GUIDE.md).
+
+## Usage (CLI)
+
+All commands accept `--company "<name>"` plus either `--period this-month` /
+`--period last-month`, or an explicit `--from YYYY-MM-DD --to YYYY-MM-DD`
+range.
+
+```bash
+# Extract P&L and Balance Sheet
 npm run extract -- --company "My Company" --period this-month
-
-# Extract both reports for the previous calendar month
-npm run extract -- --company "My Company" --period last-month
-
-# Extract both reports for an explicit date range (financial year)
 npm run extract -- --company "My Company" --from 2024-04-01 --to 2025-03-31
+npm run extract -- --company "My Company" --period this-month --report pl   # pl | bs | both
 
-# Extract only P&L
-npm run extract -- --company "My Company" --period this-month --report pl
+# Extract the Chart of Accounts (Groups → Subgroups → Ledgers) for a period
+npm run extract-chart -- --company "My Company" --period this-month
 
-# Extract only Balance Sheet
-npm run extract -- --company "My Company" --period this-month --report bs
-```
+# Extract stock items (Opening/Closing Stock drill-down)
+npm run extract-stock-items -- --company "My Company" --period this-month
 
-### Flags
+# Extract vouchers and their ledger entries
+npm run extract-vouchers -- --company "My Company" --from 2020-04-01 --to 2021-03-31
 
-| Flag            | Required | Description                                               |
-|-----------------|----------|-----------------------------------------------------------|
-| `--company`     | Yes      | TallyPrime company name (must be open in Tally right now) |
-| `--period`      | *        | `this-month` or `last-month`                              |
-| `--from` `--to` | *        | Explicit `YYYY-MM-DD` dates (use together)                |
-| `--report`      | No       | `pl`, `bs`, or `both` (default: `both`)                   |
-
-*Either `--period` or both `--from` and `--to` must be provided.
-
-### Example output
-
-```
-Company : My Company
-Period  : This Month (2024-10) (2024-10-01 to 2024-10-31)
-Reports : P&L and Balance Sheet
-
-NOTE: TallyPrime does not return the active company name in report responses.
-Ensure the correct company is currently open in TallyPrime.
-
-  Extracting P&L... OK — 42 lines stored (snapshot #7)
-  Extracting Balance Sheet... OK — 38 lines stored (snapshot #8)
-```
-
-### What is stored in PostgreSQL
-
-Each run stores:
-
-- **`companies`** — one row per unique company name (upserted on every run).
-- **`report_snapshots`** — one row per extraction attempt, with:
-  - `status`: `PENDING` → `OK` or `ERROR`
-  - `from_date`, `to_date`: dates sent to Tally
-  - `period_label`: human-readable label (e.g. `"This Month (2024-10)"`)
-  - `raw_request`, `raw_response`: verbatim XML for audit and debugging
-  - `error_message`: populated on failure
-- **`report_lines`** — one row per financial line, only when status = `OK`:
-  - `line_order`, `line_label`, `is_group_total`, `amount_field`
-  - `raw_amount`: verbatim string from Tally XML (NULL if element was empty)
-  - `amount`: `NUMERIC(20,2)` — exact decimal, never a floating-point number
-
-Repeated extractions for the same company and period create separate snapshots;
-no existing data is overwritten.
-
-### Balance Sheet date semantics
-
-`to_date` is the operative "as of" date for a Balance Sheet.
-Whether `from_date` affects the TallyPrime Balance Sheet response is
-**unverified** — both dates are stored and sent to Tally as-is until this is
-confirmed with a live instance.
-
----
-
-## Reporting periods
-
-Three period modes are supported for both extraction and validation.
-
-### Period modes
-
-| Mode | Flags | Description |
-|------|-------|-------------|
-| This month | `--period this-month` | Full calendar month containing today |
-| Last month | `--period last-month` | Full calendar month immediately before this month |
-| Custom range | `--from YYYY-MM-DD --to YYYY-MM-DD` | Any explicit date range |
-
-`--period` and `--from`/`--to` are mutually exclusive. `--from` and `--to` must always be supplied together.
-
-### Date semantics
-
-**`this-month`** always returns the full calendar month — first day to last day inclusive — regardless of which day of the month the command is run. Running on `2026-10-23` produces `2026-10-01` to `2026-10-31`, not `2026-10-01` to `2026-10-23`.
-
-**`last-month`** returns the full calendar month immediately before the current one. January wraps correctly to December of the previous year (e.g. running in January 2024 yields `2023-12-01` to `2023-12-31`). February's last day is determined by the Date API and correctly reflects leap years.
-
-**Custom range** (`--from`/`--to`): dates must be in `YYYY-MM-DD` format. `from-date` must not be later than `to-date`. Out-of-range calendar dates (e.g. `2024-02-30`, `2024-09-31`, `2023-02-29`) are rejected with an error before any Tally or database call is made. V8's `Date.parse` overflows these dates to the next month rather than returning NaN, so a UTC round-trip check is applied to detect them.
-
-Dates are stored in the database as `YYYY-MM-DD` (ISO 8601, compatible with PostgreSQL `DATE`). Dates sent to Tally use `YYYYMMDD` (dashes stripped), as required by the `SVFROMDATE`/`SVTODATE` variables.
-
-### Automated test coverage
-
-22 tests in `tests/extract/periods.test.ts` verify:
-
-- `getThisMonth` returns the correct first and last day from any day in the month, including the first day, last day, and mid-month
-- `getLastMonth` wraps correctly across year boundaries (January → December of previous year)
-- Leap-year February has 29 days (2024-02-29 is valid); non-leap-year February has 28 days (2023-02-29 is rejected)
-- `fromExplicitDates` accepts well-formed ranges, rejects malformed date strings, rejects `from > to`, and rejects calendar-impossible dates (Feb 30, Sep 31, non-leap Feb 29) via the UTC round-trip check
-
-### Live extraction results
-
-All three period modes have been successfully tested against a live TallyPrime instance:
-
-| Snapshot | Period | Period mode | Lines stored |
-|----------|--------|-------------|--------------|
-| #5 | 2026-10-01 to 2026-10-31 | `--period this-month` | 8 P&L lines |
-| #7 | 2026-09-01 to 2026-09-30 | `--period last-month` | 8 P&L lines |
-| #9 | 2020-04-01 to 2021-03-31 | `--from 2020-04-01 --to 2021-03-31` | 8 P&L lines |
-
-The request XML for each live extraction was verified to contain the correct `REPORTNAME`, `SVFROMDATE`, and `SVTODATE` values. These three snapshots cover all three period modes but represent one company and one report type (P&L). `last-month` date arithmetic (previous calendar month and correct last-day calculation) is additionally covered by 7 automated tests.
-
-### Observed: date range inside the financial year does not change the response
-
-For `Venkateshwara Traders` (FY 2020-04-01 to 2021-03-31), a request for April 2020 only (`--from 2020-04-01 --to 2020-04-30`, snapshots #13 P&L and #14 Balance Sheet) returned exactly the same amounts as the full-year request (snapshots #11 and #12), e.g. Sales Accounts `15828135.60`. The request XML did carry `SVFROMDATE=20200401` / `SVTODATE=20200430`. So, for these requests, narrowing the range within the financial year did not narrow Tally's figures. The cause has **not** been established (it may be how the report is invoked, or how the sample data is dated); do not assume the stored values are month-scoped. Requests for periods outside the company's financial year (Sep/Oct 2026) return mostly blank lines.
-
-### Observed blank P&L values
-
-Six of the eight P&L lines in snapshots #5 (Oct 2026) and #7 (Sep 2026) have NULL amounts. The affected lines are: Sales Accounts, Cost of Sales, Add: Purchase Accounts, Direct Expenses, Indirect Incomes, and Indirect Expenses. Opening Stock and Less: Closing Stock each carry `626347.73`.
-
-The raw request and response XML for both snapshots was inspected:
-
-- The request XML used correct values: `REPORTNAME=Profit and Loss`, `SVFROMDATE=20261001`/`20260901`, `SVTODATE=20261031`/`20260930`
-- Tally returned dual-tag `<PLAMT>` elements with both `<PLSUBAMT>` and `<BSMAINAMT>` empty for all six lines — identical XML structure to the populated historical snapshot
-- Opening Stock and Less: Closing Stock both carry `626347.73` in both snapshots — equal values; no other lines carry amounts
-- Indirect Incomes is also NULL in snapshot #9 (FY 2020-21), which has populated amounts for its other seven lines — the same blank behavior is observed across all three snapshots for this line
-
-**The blank values are genuine Tally output, not a parser or request defect** (XML inspected; the reason Tally returns blanks is not independently confirmed). NULL amounts are stored as `NULL` in the database (never coerced to zero) and classified as `NULL_MATCH` during validation. See the validation section below for what that means.
-
----
-
-## Validating reports
-
-Validation fetches a fresh live P&L from TallyPrime and compares it line-by-line against an existing stored snapshot. It requires a snapshot with `status = OK` for the given company, report type, and date range.
-
-### Commands
-
-```bash
-# Validate P&L for the current calendar month
+# Validate a stored snapshot against live Tally
 npm run validate -- --company "My Company" --period this-month
 
-# Validate for the previous calendar month
-npm run validate -- --company "My Company" --period last-month
-
-# Validate for an explicit date range
-npm run validate -- --company "My Company" --from 2020-04-01 --to 2021-03-31
-
-# Validate P&L only
-npm run validate -- --company "My Company" --period this-month --report pl
+# Compare stored P&L ledger lines against stored vouchers (no Tally call)
+npm run reconcile -- --company "My Company" --from 2021-01-01 --to 2021-01-31
 ```
 
-The same `--company`, `--period`, `--from`/`--to`, and `--report` flags apply as for extraction. Balance Sheet validation is not yet supported (`--report bs` exits with a skip notice; `--report both` validates P&L only).
+Each extraction flag, and the reporting-period rules (`this-month` /
+`last-month` / custom range, leap years, year-wrap), are enforced the same
+way across every command and covered by `tests/extract/periods.test.ts`.
 
-### Important — company verification
+## What gets stored
 
-TallyPrime does not return the active company name in report XML responses. The tool cannot verify which company is currently open. Always ensure the correct company is open in TallyPrime before running a validation.
+- **`companies`** — one row per company name, upserted on every run.
+- **`report_snapshots`** — one row per extraction attempt: status
+  (`PENDING`/`OK`/`NO_DATA`/`ERROR`), requested dates, and the verbatim raw
+  request/response XML for audit.
+- **`report_lines`** / **`report_detail_lines`** — one row per summary line
+  and, when `--detail yes` (the default), per ledger/sub-group line beneath
+  it. Amounts are stored as `NUMERIC(20,2)`, exactly as Tally sent them;
+  blank fields are `NULL`, never zero.
+- **Chart of Accounts, vouchers and ledger entries** — the full Group →
+  Ledger hierarchy and every voucher Tally returns for a period, with
+  voucher-to-ledger matching confidence recorded explicitly.
+- **`validation_runs`** — one row per validation, with per-line results.
 
-### Validation result classification
+Repeated extractions for the same company/period never overwrite existing
+data — each run creates a new snapshot.
 
-Each stored line is compared against its live counterpart matched by `line_order` and `line_label`.
+## Validation result classification
 
 | Result | Meaning |
 |--------|---------|
-| `MATCH` | Both stored and live amounts are non-null and equal |
-| `NULL_MATCH` | Both stored and live amounts are null — consistent absence, not a numerical check |
+| `MATCH` | Stored and live amounts are both non-null and equal |
+| `NULL_MATCH` | Both stored and live amounts are null — consistent absence, not a numeric check |
 | `MISMATCH` | Amounts differ, including one-null/one-non-null |
 | `ONLY_IN_DB` | Line exists in the stored snapshot but not in the live response |
 | `ONLY_IN_TALLY` | Line exists in the live response but not in the stored snapshot |
 | `STRUCTURAL_CHANGE` | Line order or label differs between stored and live |
 
-`PASS` means only that no inconsistency was detected between the stored snapshot and a fresh Tally response. It is not proof the figures are correct in Tally's books, and `NULL_MATCH` (blank vs blank) is **not** a numeric verification.
+Overall run status:
 
-Overall status is `PASS` when there are zero mismatches, zero only-in-DB, and zero only-in-Tally lines. `NULL_MATCH` lines do not cause failure — they reflect account groups that were inactive in both the stored snapshot and the live fetch, with no amount to verify numerically.
+| Status | When |
+|--------|------|
+| `PASS` | No failures, and at least one non-zero section total matched on both sides |
+| `FAIL` | Any mismatch, structural change, only-in-DB or only-in-Tally line |
+| `INCONCLUSIVE` | No failures, but not enough numeric evidence (e.g. every matching line is blank, or all matched totals are zero) |
+| `ERROR` | The live fetch or parse failed |
 
-The CLI output line reports `matched` (numeric `MATCH`) and `null-to-null` (`NULL_MATCH`) separately:
+`NULL_MATCH` lines never count toward `PASS` — a genuine `0.00` is treated as
+real evidence, blank is not, and the two are never confused.
 
-```
-Lines: 2 matched, 6 null-to-null, 0 mismatches, 0 only-in-DB, 0 only-in-Tally
-Result: PASS
-```
-
-This matches the observed output for Oct 2026 and Sep 2026 snapshots, where 6 lines are consistently blank in both the stored snapshot and a live re-fetch for the same period.
-
-### What is stored per validation run
-
-Each run inserts one row into `validation_runs`:
-
-- `snapshot_id`: the snapshot being validated
-- `status`: `PASS`, `FAIL`, or `ERROR`
-- `matched_count`: numeric `MATCH` lines plus `NULL_MATCH` lines (both are consistent)
-- `mismatch_count`, `only_in_db_count`, `only_in_tally_count`
-- `detail_json`: per-line array including `result` (`MATCH` or `NULL_MATCH`), amounts, and labels — allows post-hoc inspection of which lines were numerically verified vs. consistently absent
-
-### Unresolved limitations
-
-- Balance Sheet **extraction** is implemented; Balance Sheet **validation** is not, and is outside the assignment (which asks for P&L validation only). `--report bs` and `--report both` skip it with a notice.
-- Mismatch detection was additionally demonstrated live: inside a rolled-back transaction, the stored Sales Accounts amount of snapshot #11 was changed by 0.01 (`15828135.60` → `15828135.61`); the comparison against live Tally returned `FAIL` with one `MISMATCH`, and the original value was unchanged after rollback.
-- No automated tests run against a live Tally instance. All validation tests use mock HTTP responses derived from real captured XML fixtures.
-- `NULL_MATCH` confirms consistent absence but does not verify that the amount *should* be absent. A line that is incorrectly zero in both stored and live data will not be detected.
-
----
-
-## Running tests
+## Testing
 
 ```bash
-npm test
+npm test                 # backend — mocked HTTP and PostgreSQL, no live Tally needed
+npm run test:db-live      # one suite that does need a live PostgreSQL connection
+cd frontend && npm test   # frontend component tests (Vitest)
 ```
 
-194 tests pass (zero failures). Coverage includes:
+The backend suite covers period calculation, XML parsing (P&L, Balance
+Sheet, Chart of Accounts, vouchers, stock items), amount parsing, database
+persistence, extraction/validation orchestration, voucher classification and
+matching, and the reconciliation rules — using real captured Tally XML as
+fixtures (`tests/fixtures/`).
 
-- **Period calculation** (`tests/extract/periods.test.ts`): 22 tests for `getThisMonth`, `getLastMonth`, `fromExplicitDates`, and `toTallyDate` — including leap-year boundaries, year-wrap, invalid calendar dates, and the UTC round-trip guard for V8 date overflow
-- **Parser** (`tests/tally/parser.test.ts`): P&L and Balance Sheet parsing, dual-tag XML field selection, empty-amount handling, and error cases
-- **Database persistence** (`tests/extract/store.test.ts`, `tests/validate/store.test.ts`): mock pool — no live PostgreSQL required
-- **Extraction orchestration** (`tests/extract/extract.test.ts`): mock HTTP and mock pool — no live Tally or PostgreSQL required
-- **Validation comparison** (`tests/validate/compare.test.ts`): `MATCH`, `NULL_MATCH`, `MISMATCH`, `ONLY_IN_DB`, `ONLY_IN_TALLY` classification
-- **Validation orchestration** (`tests/validate/validate.test.ts`): `PASS`/`FAIL`/`ERROR` flows, correct DB query sequence and parameter values
+## Scripts reference
 
----
+| Script | Purpose |
+|--------|---------|
+| `npm run typecheck` | Type-check the backend (no emitted files) |
+| `npm run migrate` | Apply pending database migrations |
+| `npm run extract` | Extract P&L / Balance Sheet reports |
+| `npm run extract-chart` | Extract the Chart of Accounts for a period |
+| `npm run extract-stock-items` | Extract stock items (stock drill-down) |
+| `npm run extract-vouchers` | Extract vouchers and their ledger entries |
+| `npm run validate` | Validate stored snapshots against live Tally |
+| `npm run reconcile` | Compare stored P&L ledgers against stored vouchers |
+| `npm run api` | Start the backend API server |
+| `npm run api:dev` | Start the API server with auto-restart on change |
+| `npm test` | Run all backend tests (mocked) |
+| `npm run test:db-live` | Run the one test suite that needs a live PostgreSQL connection |
 
-## Scripts
+Frontend (`cd frontend`): `npm run dev`, `npm run build`, `npm test`, `npm run lint`.
 
-| Script              | Purpose                                               |
-|---------------------|-------------------------------------------------------|
-| `npm run typecheck` | Check TypeScript types (no output files)              |
-| `npm run migrate`   | Apply pending database migrations                     |
-| `npm run extract`   | Extract reports from TallyPrime (see flags above)     |
-| `npm run validate`  | Validate stored snapshots against live Tally data     |
-| `npm test`          | Run all automated tests                               |
+## Known limitations
 
----
+- TallyPrime never returns the active company's name in a report response —
+  the tool cannot verify which company answered a request. Always confirm
+  the correct company is open in Tally before extracting or validating.
+- Reconciliation covers P&L ledger lines against posting vouchers only; it
+  does not cover Balance Sheet figures (which also depend on opening
+  balances that vouchers don't contain), and a voucher missing from both
+  sides would go unnoticed.
+- Inventory, batch, cost-centre and bill-by-bill detail are not extracted.
+- On the sample dataset used during development, one P&L section total
+  (Sales Accounts) was found to include stock-only vouchers and
+  not-yet-invoiced delivery notes that posting-voucher reconciliation
+  doesn't account for — a small residual stayed unexplained. The
+  discrepancy is always surfaced, never silently corrected.
+- Everything above was exercised against one TallyPrime instance and one
+  sample company; the automated test suite proves the logic matches its
+  captured fixtures, not that every Tally installation behaves identically.
 
-## Open questions (pending live Tally verification)
+## Project structure
 
-- Whether `from_date` affects Balance Sheet output from Tally. **Not resolved.**
-  One observation: April 2020 and the full FY 2020-21 gave identical Balance Sheet
-  amounts for this company (see above), but that does not establish the rule.
-  Both dates are stored verbatim as sent.
-- Why "Difference in opening balances" appears on the TallyPrime Balance Sheet
-  screen but not in the XML response.
-- Whether `SVCURRENTCOMPANY` is needed in the request XML to target a specific
-  company when multiple companies are loaded in TallyPrime.
-- The exact XML response nesting path (`ENVELOPE > BODY > DATA > COLLECTION`
-  assumed; the recursive collection finder tolerates variations).
-
-**Investigated:** Empty `PLSUBAMT`/`BSMAINAMT` fields are not a parser or
-request defect. Raw XML inspection of snapshots #5 and #7 confirmed correct
-request parameters (`REPORTNAME`, `SVFROMDATE`, `SVTODATE`) and showed Tally
-returning empty strings for six of eight P&L lines — same dual-tag structure
-as the populated FY 2020-21 snapshot. The reason Tally returns empty strings
-for those lines in those periods is not independently confirmed against Tally
-documentation. Empty strings are stored as NULL; classified as `NULL_MATCH`
-during validation.
+```
+src/
+  api/          Express API server
+  cli/          CLI entry points (extract, validate, reconcile, ...)
+  db/           Connection pool and SQL migrations
+  extract/      Extraction orchestration (reports, chart, vouchers, stock)
+  tally/        Tally HTTP client, XML request builders and parsers
+  validate/     Validation, reconciliation and comparison logic
+tests/          Mirrors src/, plus tests/fixtures/ (captured Tally XML)
+frontend/       React + Vite web UI
+docs/           DEMO_GUIDE.md — a read-only walkthrough of stored data
+```

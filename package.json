@@ -8,14 +8,25 @@
     "migrate": "tsx src/db/migrations/run.ts",
     "extract": "tsx src/cli/extract.ts",
     "validate": "tsx src/cli/validate.ts",
-    "test": "node --require tsx/cjs --test tests/tally/parser.test.ts tests/tally/client.test.ts tests/extract/periods.test.ts tests/extract/store.test.ts tests/extract/extract.test.ts tests/cli/args.test.ts tests/validate/compare.test.ts tests/validate/validate.test.ts tests/cli/validate_args.test.ts"
+    "extract-vouchers": "tsx src/cli/extract_vouchers.ts",
+    "extract-chart": "tsx src/cli/extract_chart.ts",
+    "extract-stock-items": "tsx src/cli/extract_stock_items.ts",
+    "reconcile": "tsx src/cli/reconcile.ts",
+    "api": "tsx src/api/server.ts",
+    "api:dev": "tsx watch src/api/server.ts",
+    "test": "node --require tsx/cjs --test tests/tally/parser.test.ts tests/tally/requests.test.ts tests/tally/client.test.ts tests/tally/amount.test.ts tests/tally/detail_parser.test.ts tests/tally/xml_text.test.ts tests/tally/voucher_parser.test.ts tests/tally/chart_parser.test.ts tests/tally/stock_parser.test.ts tests/extract/voucher_classify.test.ts tests/extract/vouchers.test.ts tests/extract/chart_hierarchy.test.ts tests/extract/chart_match.test.ts tests/extract/chart.test.ts tests/extract/stock.test.ts tests/extract/extract_chart_link.test.ts tests/extract/chart_group_match.test.ts tests/extract/chart_voucher_match.test.ts tests/extract/chart_voucher_ledger_vouchers.test.ts tests/extract/snapshot_ledger_vouchers.test.ts tests/extract/financial_year.test.ts tests/extract/chart_tree.test.ts tests/extract/chart_tree_store.test.ts tests/db/migrations.test.ts tests/db/migrations_005.test.ts tests/db/migrations_006.test.ts tests/extract/periods.test.ts tests/extract/store.test.ts tests/extract/extract.test.ts tests/extract/assess.test.ts tests/cli/args.test.ts tests/extract/voucher_store_read.test.ts tests/validate/compare.test.ts tests/validate/chart_resolve.test.ts tests/validate/validate.test.ts tests/validate/reconcile.test.ts tests/validate/reconcile_bs.test.ts tests/validate/voucher_diff.test.ts tests/validate/voucher_live.test.ts tests/cli/validate_args.test.ts tests/api/app.test.ts tests/api/extract.test.ts tests/api/snapshots.test.ts tests/api/report_drilldown.test.ts tests/api/validate.test.ts tests/api/vouchers.test.ts tests/api/chart_ledger_vouchers.test.ts tests/api/chart_extractions.test.ts tests/api/stock_extractions.test.ts tests/api/reconcile.test.ts tests/api/validation-runs.test.ts tests/api/voucher_diff.test.ts",
+    "test:db-live": "node --require tsx/cjs --test tests/db/chart_triggers.test.ts"
   },
   "dependencies": {
+    "cors": "^2.8.6",
     "dotenv": "^16.0.0",
-    "fast-xml-parser": "^4.5.7",
+    "express": "^5.3.0",
+    "fast-xml-parser": "^5.12.1",
     "pg": "^8.0.0"
   },
   "devDependencies": {
+    "@types/cors": "^2.8.19",
+    "@types/express": "^5.0.6",
     "@types/node": "^22.0.0",
     "@types/pg": "^8.0.0",
     "tsx": "^4.0.0",

@@ -6,6 +6,7 @@ import {
   parseProfitAndLoss,
   parseBalanceSheet,
   checkForTallyError,
+  parseCompanyAccountingDates,
 } from '../../src/tally/parser';
 
 const fixtures = join(__dirname, '../fixtures');
@@ -13,6 +14,33 @@ const fixtures = join(__dirname, '../fixtures');
 function fixture(name: string): string {
   return readFileSync(join(fixtures, name), 'utf-8');
 }
+
+test('parseCompanyAccountingDates: returns validated dates for the requested company', () => {
+  const xml = `<ENVELOPE><BODY><DATA><COLLECTION>
+    <COMPANY><NAME>Venkateshwara Traders</NAME><STARTINGFROM TYPE="Date">20260401</STARTINGFROM>
+      <BOOKSFROM TYPE="Date">20250401</BOOKSFROM></COMPANY>
+  </COLLECTION></DATA></BODY></ENVELOPE>`;
+  assert.deepEqual(parseCompanyAccountingDates(xml, 'Venkateshwara Traders'), {
+    companyName: 'Venkateshwara Traders',
+    startingFrom: '2026-04-01',
+    booksFrom: '2025-04-01',
+  });
+});
+
+test('parseCompanyAccountingDates: rejects missing company metadata rather than guessing', () => {
+  assert.throws(
+    () => parseCompanyAccountingDates('<ENVELOPE><BODY><DATA><COLLECTION/></DATA></BODY></ENVELOPE>', 'Missing'),
+    /did not return accounting dates/,
+  );
+});
+
+test('parseCompanyAccountingDates: rejects invalid company dates', () => {
+  const xml = `<ENVELOPE><BODY><DATA><COLLECTION>
+    <COMPANY><NAME>Venkateshwara Traders</NAME><STARTINGFROM>20260230</STARTINGFROM>
+      <BOOKSFROM>20250401</BOOKSFROM></COMPANY>
+  </COLLECTION></DATA></BODY></ENVELOPE>`;
+  assert.throws(() => parseCompanyAccountingDates(xml, 'Venkateshwara Traders'), /invalid StartingFrom date/);
+});
 
 // ── P&L ──────────────────────────────────────────────────────────────────────
 
@@ -252,5 +280,57 @@ test('checkForTallyError: throws on LINEERROR element', () => {
       '<ENVELOPE><HEADER><LINEERROR>Company is not opened</LINEERROR></HEADER></ENVELOPE>',
     ),
     { name: 'TallyResponseError' },
+  );
+});
+
+test('checkForTallyError: throws on a bare RESPONSE/LINEERROR with no ENVELOPE wrapper', () => {
+  // Verified live: this is the exact shape Tally sends when SVCurrentCompany
+  // cannot be set to an unloaded company name.
+  assert.throws(
+    () => checkForTallyError(
+      "<RESPONSE>\n <LINEERROR>Could not set 'SVCurrentCompany' to 'Nonexistent Test Company'</LINEERROR>\n</RESPONSE>",
+    ),
+    { name: 'TallyResponseError', message: /SVCurrentCompany/ },
+  );
+});
+
+// ── Invalid numeric data ─────────────────────────────────────────────────────
+
+test('parseProfitAndLoss: non-numeric amount → TallyParseError naming the line', () => {
+  assert.throws(
+    () => parseProfitAndLoss(fixture('pl_invalid_amount.xml')),
+    (err: Error) =>
+      err.name === 'TallyParseError' &&
+      err.message.includes('Sales Accounts') &&
+      err.message.includes('1,23'),
+  );
+});
+
+test('parseProfitAndLoss: genuine zero stays "0.00", blank stays null, they are distinct', () => {
+  const lines = parseProfitAndLoss(fixture('pl_mixed_zero.xml'));
+  assert.equal(lines.find((l) => l.lineLabel === 'Direct Expenses')!.rawAmount, '0.00');
+  assert.equal(lines.find((l) => l.lineLabel === 'Sales Accounts')!.rawAmount, null);
+});
+
+test('parseBalanceSheet: non-numeric amount → TallyParseError', () => {
+  const xml = fixture('bs_fy2020_21.xml').replace(/<BSMAINAMT>[-\d.]+<\/BSMAINAMT>/, '<BSMAINAMT>12abc</BSMAINAMT>');
+  assert.throws(() => parseBalanceSheet(xml), { name: 'TallyParseError' });
+});
+
+// ── Formatted (comma-separated) amounts ──────────────────────────────────────
+
+test('parseProfitAndLoss: comma-grouped amounts are valid; raw string and sign preserved', () => {
+  const lines = parseProfitAndLoss(fixture('pl_comma_amount.xml'));
+  const by = (l: string) => lines.find((x) => x.lineLabel === l)!;
+  assert.equal(by('Sales Accounts').rawAmount,     '1,234.00');     // western grouping, verbatim
+  assert.equal(by('Cost of Sales').rawAmount,      '-12,34,567.50'); // Indian grouping, sign kept
+  assert.equal(by('Direct Expenses').rawAmount,    '0.00');          // genuine zero
+  assert.equal(by('Indirect Incomes').rawAmount,   null);            // blank stays null
+});
+
+test('parseProfitAndLoss: malformed grouping "1,23" is rejected', () => {
+  assert.throws(
+    () => parseProfitAndLoss(fixture('pl_invalid_amount.xml')),
+    { name: 'TallyParseError' },
   );
 });

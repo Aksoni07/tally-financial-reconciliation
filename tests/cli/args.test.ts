@@ -177,3 +177,21 @@ test('parseArgs: bare argument without -- throws', () => {
     { message: /--/ },
   );
 });
+
+// ── --detail ─────────────────────────────────────────────────────────────────
+
+test('parseArgs: --detail defaults to yes (detail extraction on)', () => {
+  assert.equal(parseArgs(['--company', 'Acme', '--period', 'this-month']).detail, true);
+});
+
+test('parseArgs: --detail no turns detail extraction off; yes keeps it on', () => {
+  assert.equal(parseArgs(['--company', 'Acme', '--period', 'this-month', '--detail', 'no']).detail, false);
+  assert.equal(parseArgs(['--company', 'Acme', '--period', 'this-month', '--detail', 'yes']).detail, true);
+});
+
+test('parseArgs: --detail rejects other values', () => {
+  assert.throws(
+    () => parseArgs(['--company', 'Acme', '--period', 'this-month', '--detail', 'maybe']),
+    /Unknown --detail "maybe"/,
+  );
+});

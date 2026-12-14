@@ -3,10 +3,6 @@ import dotenv from 'dotenv';
 
 dotenv.config();
 
-/**
- * Reads a required environment variable. Throws a clear error at startup
- * rather than failing silently with an undefined value later.
- */
 function requireEnv(name: string): string {
   const value = process.env[name];
   if (value === undefined || value === '' || value === 'FILL_THIS_IN') {
@@ -18,13 +14,7 @@ function requireEnv(name: string): string {
   return value;
 }
 
-/**
- * Shared connection pool for all application queries.
- *
- * pg returns NUMERIC columns as strings, which is correct for financial data.
- * Never assign a NUMERIC column to a JavaScript number — use the string
- * directly for comparisons and display.
- */
+// pg returns NUMERIC columns as strings — never assign one to a JS number, use the string directly
 export const pool = new Pool({
   host:     requireEnv('DB_HOST'),
   port:     parseInt(requireEnv('DB_PORT'), 10),
@@ -33,9 +23,6 @@ export const pool = new Pool({
   password: requireEnv('DB_PASSWORD'),
 });
 
-/**
- * Gracefully close all pool connections. Call this at process exit.
- */
 export async function disconnect(): Promise<void> {
   await pool.end();
 }

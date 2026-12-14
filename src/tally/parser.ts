@@ -1,26 +1,6 @@
-/**
- * Tally XML response parser.
- *
- * Converts raw XML from TallyPrime into arrays of RawReportLine.
- *
- * Design principles
- * ─────────────────
- * - parseTagValue: false  — all tag values stay as strings; no automatic
- *   float/boolean coercion.  This preserves exact decimal strings like
- *   "15828135.60" and avoids floating-point loss.
- * - isArray for alternating siblings — fast-xml-parser collects all
- *   DSPACCNAME/PLAMT (P&L) or BSNAME/BSAMT (Balance Sheet) elements at the
- *   same level into parallel arrays that are then zipped by index.
- * - Signs are stored exactly as returned by Tally — never negated.
- * - Empty elements → rawAmount = null.  Zero is never substituted silently.
- * - checkForTallyError is called before any structure is accessed so that
- *   Tally error payloads produce TallyResponseError, not TallyParseError.
- */
-
 import { XMLParser } from 'fast-xml-parser';
 import { RawReportLine, TallyParseError, TallyResponseError } from './types';
-
-// ── Parsers ──────────────────────────────────────────────────────────────────
+import { isValidAmount, amountStorageProblem } from './amount';
 
 const PL_PARSER = new XMLParser({
   isArray:       (name) => name === 'DSPACCNAME' || name === 'PLAMT',
@@ -34,19 +14,17 @@ const BS_PARSER = new XMLParser({
   trimValues:    false,
 });
 
-// Generic parser used only for error detection (no isArray needed).
 const ERR_PARSER = new XMLParser({
   parseTagValue: false,
   trimValues:    false,
 });
 
-// ── Helpers ──────────────────────────────────────────────────────────────────
+const COMPANY_PARSER = new XMLParser({
+  isArray:       (name) => name === 'COMPANY',
+  parseTagValue: false,
+  trimValues:    true,
+});
 
-/**
- * Recursively find the first object that contains both key1 and key2 as
- * arrays.  Used to locate the report data collection regardless of the exact
- * nesting path (ENVELOPE > BODY > DATA > COLLECTION, etc.).
- */
 function findCollection(
   obj: unknown,
   key1: string,
@@ -66,24 +44,24 @@ function findCollection(
   return null;
 }
 
-/**
- * Convert a value returned by fast-xml-parser to a rawAmount string or null.
- *
- * - null/undefined → null
- * - value whose trimmed form is '' (empty element) → null
- * - any other value → String(value) verbatim (trimmed only at ends)
- */
-function toRawAmount(value: unknown): string | null {
+
+function toRawAmount(value: unknown, where: string): string | null {
   if (value === undefined || value === null) return null;
   const s = String(value);
-  return s.trim() === '' ? null : s;
+  if (s.trim() === '') return null;
+  if (!isValidAmount(s)) {
+    throw new TallyParseError(
+      `${where}: invalid numeric amount ${JSON.stringify(s.trim())}`,
+    );
+  }
+  const problem = amountStorageProblem(s);
+  if (problem !== null) {
+    throw new TallyParseError(`${where}: amount ${JSON.stringify(s.trim())} ${problem}`);
+  }
+  return s;
 }
 
-/**
- * Extract the display name from a DSPACCNAME element value.
- * TallyPrime always nests text inside <DSPDISPNAME>.  Guard against the
- * degenerate case where the element contains plain text directly.
- */
+
 function extractDisplayName(entry: unknown): string {
   if (typeof entry === 'string') return entry.trim();
   if (entry !== null && typeof entry === 'object') {
@@ -93,71 +71,122 @@ function extractDisplayName(entry: unknown): string {
   return '';
 }
 
-// ── Error check ───────────────────────────────────────────────────────────────
 
-/**
- * Inspect the XML for Tally error markers and throw TallyResponseError if
- * found.  Called before attempting to navigate the data structure so that
- * error payloads are not mistaken for parse failures.
- *
- * Tally error shapes:
- *   <ENVELOPE><RESPONSE>...</RESPONSE></ENVELOPE>
- *   <ENVELOPE><HEADER><LINEERROR>...</LINEERROR></HEADER></ENVELOPE>
- */
 export function checkForTallyError(xml: string): void {
-  // Fast-path: avoid a full parse on every successful response.
   if (!xml.includes('<RESPONSE>') && !xml.includes('<LINEERROR>')) return;
 
   let parsed: Record<string, unknown>;
   try {
     parsed = ERR_PARSER.parse(xml) as Record<string, unknown>;
   } catch {
-    // If the XML is so broken we can't even parse for errors, let the
-    // caller's parse attempt throw a TallyParseError.
-    return;
+    return; // too broken to even check for errors; let the caller's own parse throw instead
   }
 
   const envelope = parsed?.ENVELOPE as Record<string, unknown> | undefined;
-  if (!envelope) return;
+  const topLevelResponse = parsed?.RESPONSE as Record<string, unknown> | string | undefined;
 
-  if (envelope.RESPONSE) {
+  if (envelope?.RESPONSE) {
     throw new TallyResponseError(`Tally error: ${envelope.RESPONSE}`);
   }
 
-  const header = envelope.HEADER as Record<string, unknown> | undefined;
+  if (topLevelResponse) {
+    const lineError = typeof topLevelResponse === 'object' ? topLevelResponse.LINEERROR : undefined;
+    throw new TallyResponseError(`Tally error: ${lineError ?? topLevelResponse}`);
+  }
+
+  const header = envelope?.HEADER as Record<string, unknown> | undefined;
   if (header?.LINEERROR) {
     throw new TallyResponseError(`Tally error: ${header.LINEERROR}`);
   }
 
-  // Fallback: the tag was in the XML but somehow not surfaced via the path
-  // above.  Still treat it as an error response.
   if (xml.includes('<LINEERROR>')) {
     throw new TallyResponseError('Tally returned a LINEERROR response');
   }
 }
 
-// ── P&L parser ───────────────────────────────────────────────────────────────
 
-/**
- * Parse a TallyPrime Profit & Loss XML response into RawReportLine[].
- *
- * XML structure expected:
- *   Alternating <DSPACCNAME>/<PLAMT> siblings inside a COLLECTION element.
- *   Each PLAMT may contain one or both of:
- *     <BSMAINAMT> — group header total  (isGroupTotal = true)
- *     <PLSUBAMT>  — detail line         (isGroupTotal = false)
- *
- *   Real TallyPrime responses include both tags in every PLAMT element;
- *   one carries the amount and the other is empty.  Selection is by
- *   content (toRawAmount result), not by tag presence.
- *
- *   If both tags are blank, BSMAINAMT is preferred (group total by
- *   convention).  If both are populated, TallyParseError is thrown
- *   because the result would be ambiguous.
- *
- * @throws TallyResponseError  If Tally returned an error payload.
- * @throws TallyParseError     If the XML does not match the expected structure.
- */
+export function parseCompanyList(xml: string): string[] {
+  checkForTallyError(xml);
+
+  let parsed: unknown;
+  try {
+    parsed = COMPANY_PARSER.parse(xml);
+  } catch (err) {
+    throw new TallyParseError(
+      `Failed to parse company list XML: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+
+  const envelope = (parsed as Record<string, unknown>)?.ENVELOPE as Record<string, unknown> | undefined;
+  const body     = envelope?.BODY as Record<string, unknown> | undefined;
+  const data     = body?.DATA as Record<string, unknown> | undefined;
+  const coll     = data?.COLLECTION as Record<string, unknown> | undefined;
+  const companyField = coll?.COMPANY;
+
+  if (companyField === undefined) {
+    return []; 
+  }
+
+  const companies = companyField as Record<string, unknown>[];
+  return companies.map((c) => String(c.NAME ?? '').trim()).filter((name) => name !== '');
+}
+
+export interface CompanyAccountingDates {
+  companyName: string;
+  startingFrom: string;
+  booksFrom: string;
+}
+
+export function parseCompanyAccountingDates(xml: string, expectedCompany: string): CompanyAccountingDates {
+  checkForTallyError(xml);
+
+  let parsed: unknown;
+  try {
+    parsed = COMPANY_PARSER.parse(xml);
+  } catch (err) {
+    throw new TallyParseError(
+      `Failed to parse company accounting dates XML: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+
+  const envelope = (parsed as Record<string, unknown>)?.ENVELOPE as Record<string, unknown> | undefined;
+  const body = envelope?.BODY as Record<string, unknown> | undefined;
+  const data = body?.DATA as Record<string, unknown> | undefined;
+  const collection = data?.COLLECTION as Record<string, unknown> | undefined;
+  const companyField = collection?.COMPANY;
+  const companies = Array.isArray(companyField)
+    ? companyField as Record<string, unknown>[]
+    : companyField && typeof companyField === 'object'
+      ? [companyField as Record<string, unknown>]
+      : [];
+  const company = companies.find((entry) => String(entry.NAME ?? '').trim() === expectedCompany);
+  if (!company) {
+    throw new TallyParseError(`Tally did not return accounting dates for "${expectedCompany}".`);
+  }
+
+  const normalizeDate = (value: unknown, field: string): string => {
+    const raw = String(value ?? '').trim();
+    const date = /^\d{8}$/.test(raw)
+      ? `${raw.slice(0, 4)}-${raw.slice(4, 6)}-${raw.slice(6, 8)}`
+      : raw;
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+      throw new TallyParseError(`Tally returned an invalid ${field} date for "${expectedCompany}".`);
+    }
+    const parsedDate = Date.parse(`${date}T00:00:00Z`);
+    if (Number.isNaN(parsedDate) || new Date(parsedDate).toISOString().slice(0, 10) !== date) {
+      throw new TallyParseError(`Tally returned an invalid ${field} date for "${expectedCompany}".`);
+    }
+    return date;
+  };
+
+  return {
+    companyName: expectedCompany,
+    startingFrom: normalizeDate(company.STARTINGFROM, 'StartingFrom'),
+    booksFrom: normalizeDate(company.BOOKSFROM, 'BooksFrom'),
+  };
+}
+
+
 export function parseProfitAndLoss(xml: string): RawReportLine[] {
   checkForTallyError(xml);
 
@@ -207,8 +236,9 @@ export function parseProfitAndLoss(xml: string): RawReportLine[] {
       );
     }
 
-    const bsMainVal = hasBsMain ? toRawAmount(amtEntry.BSMAINAMT) : null;
-    const plSubVal  = hasPlSub  ? toRawAmount(amtEntry.PLSUBAMT)  : null;
+    const where = `P&L line ${i + 1} ("${lineLabel}")`;
+    const bsMainVal = hasBsMain ? toRawAmount(amtEntry.BSMAINAMT, where) : null;
+    const plSubVal  = hasPlSub  ? toRawAmount(amtEntry.PLSUBAMT, where)  : null;
 
     if (bsMainVal !== null && plSubVal !== null) {
       throw new TallyParseError(
@@ -217,8 +247,7 @@ export function parseProfitAndLoss(xml: string): RawReportLine[] {
       );
     }
 
-    // Select by content.  If both are blank and BSMAINAMT tag is present,
-    // fall back to BSMAINAMT (group total by convention).
+    // If both are blank, BSMAINAMT tag presence decides (group total by convention).
     if (bsMainVal !== null || (hasBsMain && plSubVal === null)) {
       isGroupTotal = true;
       amountField  = 'BSMAINAMT';
@@ -241,24 +270,7 @@ export function parseProfitAndLoss(xml: string): RawReportLine[] {
   return lines;
 }
 
-// ── Balance Sheet parser ──────────────────────────────────────────────────────
-
-/**
- * Parse a TallyPrime Balance Sheet XML response into RawReportLine[].
- *
- * XML structure expected:
- *   Alternating <BSNAME>/<BSAMT> siblings inside a COLLECTION element.
- *   Each BSNAME contains one <DSPACCNAME> which contains <DSPDISPNAME>.
- *   Each BSAMT may contain one or both of:
- *     <BSMAINAMT> — group header total  (isGroupTotal = true)
- *     <BSSUBAMT>  — detail line         (isGroupTotal = false)
- *
- *   Same dual-tag selection rules as parseProfitAndLoss: content-based,
- *   BSMAINAMT preferred when both blank, TallyParseError when both populated.
- *
- * @throws TallyResponseError  If Tally returned an error payload.
- * @throws TallyParseError     If the XML does not match the expected structure.
- */
+// Alternating BSNAME/BSAMT siblings; same BSMAINAMT/BSSUBAMT selection rule as parseProfitAndLoss.
 export function parseBalanceSheet(xml: string): RawReportLine[] {
   checkForTallyError(xml);
 
@@ -310,8 +322,9 @@ export function parseBalanceSheet(xml: string): RawReportLine[] {
       );
     }
 
-    const bsMainVal = hasBsMain ? toRawAmount(amtEntry.BSMAINAMT) : null;
-    const bsSubVal  = hasBsSub  ? toRawAmount(amtEntry.BSSUBAMT)  : null;
+    const where = `Balance Sheet line ${i + 1} ("${lineLabel}")`;
+    const bsMainVal = hasBsMain ? toRawAmount(amtEntry.BSMAINAMT, where) : null;
+    const bsSubVal  = hasBsSub  ? toRawAmount(amtEntry.BSSUBAMT, where)  : null;
 
     if (bsMainVal !== null && bsSubVal !== null) {
       throw new TallyParseError(
@@ -320,8 +333,7 @@ export function parseBalanceSheet(xml: string): RawReportLine[] {
       );
     }
 
-    // Select by content.  If both are blank and BSMAINAMT tag is present,
-    // fall back to BSMAINAMT (group total by convention).
+    // If both are blank, BSMAINAMT tag presence decides (group total by convention).
     if (bsMainVal !== null || (hasBsMain && bsSubVal === null)) {
       isGroupTotal = true;
       amountField  = 'BSMAINAMT';

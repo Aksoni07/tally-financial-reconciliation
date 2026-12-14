@@ -3,3 +3,25 @@ dist/
 .env
 *.log
 .claude/
+
+backups/
+
+# build artifacts
+*.tsbuildinfo
+
+# local scratch / debugging scripts — not needed to run the project
+/_rent_check.ts
+/compare-snapshots.ts
+/inspect-snapshot.ts
+/bs_explode.xml
+/pl_explode.xml
+/tally-requests.http
+/AccountingVouchers_Filled.xlsx
+
+# Postman workspace — not required to run the project
+/.postman/
+/postman/
+
+# internal planning/working docs — keep only the public demo guide
+docs/*
+!docs/DEMO_GUIDE.md

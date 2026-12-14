@@ -77,8 +77,8 @@ test('fetchRawReport: request XML contains SVFROMDATE and SVTODATE', async () =>
 
   await fetchRawReport('Balance Sheet', '20210401', '20220331', { fetchFn: spy });
 
-  assert.ok(captured.includes('<SVFROMDATE>20210401</SVFROMDATE>'));
-  assert.ok(captured.includes('<SVTODATE>20220331</SVTODATE>'));
+  assert.ok(captured.includes('<SVFROMDATE type="Date">20210401</SVFROMDATE>'));
+  assert.ok(captured.includes('<SVTODATE type="Date">20220331</SVTODATE>'));
   assert.ok(captured.includes('<REPORTNAME>Balance Sheet</REPORTNAME>'));
 });
 

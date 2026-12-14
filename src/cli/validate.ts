@@ -1,32 +1,11 @@
-/**
- * CLI entry point for report validation.
- *
- * Usage:
- *   npm run validate -- --company "My Company" --period this-month
- *   npm run validate -- --company "My Company" --period last-month
- *   npm run validate -- --company "My Company" --from 2024-04-01 --to 2025-03-31
- *   npm run validate -- --company "My Company" --period this-month --report pl
- *
- * Note: --report bs is currently unsupported (Balance Sheet date semantics
- * unverified against a live Tally instance). --report both validates P&L only
- * and prints a skip notice for Balance Sheet.
- *
- * IMPORTANT — company verification:
- *   TallyPrime does not return the active company name in report XML responses.
- *   This tool cannot verify which company is currently open in Tally.
- *   Always ensure the correct company is open in TallyPrime before running.
- */
-
 import dotenv from 'dotenv';
 import { pool, disconnect } from '../db/connection';
-import { validateReport, UnsupportedReportTypeError } from '../validate/validate';
+import { validateReport } from '../validate/validate';
 import { SnapshotNotFoundError } from '../validate/load';
 import { getThisMonth, getLastMonth, fromExplicitDates, Period } from '../extract/periods';
 import { ReportType } from '../extract/store';
 
 dotenv.config();
-
-// ── Argument parsing ──────────────────────────────────────────────────────────
 
 interface CliArgs {
   company: string;
@@ -51,13 +30,11 @@ export function parseArgs(argv: string[]): CliArgs {
     i++;
   }
 
-  // ── --company ────────────────────────────────────────────────────────────
   const company = args['company'];
   if (!company || company.trim() === '') {
     throw new Error('--company is required and must not be empty');
   }
 
-  // ── period resolution ────────────────────────────────────────────────────
   let period: Period;
   const periodFlag = args['period'];
   const fromFlag   = args['from'];
@@ -88,7 +65,6 @@ export function parseArgs(argv: string[]): CliArgs {
     );
   }
 
-  // ── --report ─────────────────────────────────────────────────────────────
   const reportFlag = (args['report'] ?? 'both') as string;
   if (reportFlag !== 'pl' && reportFlag !== 'bs' && reportFlag !== 'both') {
     throw new Error(`Unknown --report "${reportFlag}". Use: pl, bs, or both`);
@@ -96,8 +72,6 @@ export function parseArgs(argv: string[]): CliArgs {
 
   return { company, period, report: reportFlag };
 }
-
-// ── Main ──────────────────────────────────────────────────────────────────────
 
 async function main(): Promise<void> {
   const argv = process.argv.slice(2);
@@ -136,7 +110,11 @@ async function main(): Promise<void> {
   try {
     for (const reportType of reportTypes) {
       const label = reportType === 'PROFIT_AND_LOSS' ? 'P&L' : 'Balance Sheet';
-      console.log(`  Validating ${label}...`);
+      console.log(
+        reportType === 'BALANCE_SHEET'
+          ? `  Validating ${label} (as at ${period.toDate})...`
+          : `  Validating ${label}...`,
+      );
 
       try {
         const result = await validateReport(reportType, {
@@ -147,17 +125,39 @@ async function main(): Promise<void> {
 
         console.log(`  Snapshot #${result.snapshotId} (validation run #${result.validationRunId})`);
         console.log(
-          `  Lines: ${result.matched} matched, ` +
-          `${result.nullMatches} null-to-null, ` +
+          `  Lines: ${result.matched} numeric matches ` +
+          `(${result.activityMatches} non-zero section totals), ` +
+          `${result.nullMatches} null-to-null (not verified), ` +
           `${result.mismatches} mismatches, ` +
           `${result.onlyInDb} only-in-DB, ` +
           `${result.onlyInTally} only-in-Tally`,
         );
+        if (result.detail) {
+          const d = result.detail;
+          console.log(
+            `  Detail lines: ${d.matched} numeric matches, ${d.nullMatches} null-to-null, ` +
+            `${d.mismatches} mismatches, ${d.onlyInDb} only-in-DB, ${d.onlyInTally} only-in-Tally`,
+          );
+        }
         console.log(`  Result: ${result.status}`);
+        if (result.status === 'PASS') {
+          console.log(
+            '  (PASS = stored lines equal a fresh Tally response to the same ' +
+            'request, including at least one matching non-zero section total. ' +
+            'Null-to-null lines are not numerically verified.)',
+          );
+        }
+        if (result.status === 'INCONCLUSIVE') {
+          exitCode = 1;
+          console.log(
+            `  (INCONCLUSIVE: no differences found, but ${result.inconclusiveReason ?? 'there was not enough numeric evidence'}.)`,
+          );
+        }
 
         if (result.status === 'FAIL') {
           exitCode = 1;
-          const failures = result.details.filter((d) => d.result !== 'MATCH');
+          const failures = [...result.details, ...(result.detail?.lines ?? [])]
+            .filter((d) => d.result !== 'MATCH' && d.result !== 'NULL_MATCH');
           if (failures.length > 0) {
             console.log();
             console.log('  Differences:');
@@ -175,10 +175,7 @@ async function main(): Promise<void> {
         }
 
       } catch (err) {
-        if (err instanceof UnsupportedReportTypeError) {
-          // Not a hard failure — BS is explicitly deferred, not broken.
-          console.log(`  Skipped: ${err.message}`);
-        } else if (err instanceof SnapshotNotFoundError) {
+        if (err instanceof SnapshotNotFoundError) {
           exitCode = 1;
           console.log(`  No stored snapshot found: ${err.message}`);
         } else {
@@ -211,7 +208,8 @@ Flags:
   --from / --to     Explicit YYYY-MM-DD dates (use together; alternative to --period).
   --report          pl | bs | both  (default: both)
 
-Note: Balance Sheet validation (--report bs) is not yet supported.
+Result: PASS | FAIL | INCONCLUSIVE (nothing numeric compared, or suspect period).
+A Balance Sheet is validated "as at" the --to date.
 `.trim());
 }
 

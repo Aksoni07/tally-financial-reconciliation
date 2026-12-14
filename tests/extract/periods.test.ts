@@ -211,3 +211,66 @@ test('toTallyDate: strips dashes', () => {
 test('toTallyDate: already-stripped string is unchanged', () => {
   assert.equal(toTallyDate('20240401'), '20240401');
 });
+
+// ── Reporting periods for the 25 October 2026 audit date ──────────────────────
+// These pin calendar arithmetic only.
+
+import { buildReportRequest, REPORT_ID_PROFIT_AND_LOSS } from '../../src/tally/requests';
+
+const OCT_25_2026 = new Date(2026, 9, 25);
+
+test('This Month on 2026-10-25 is the full calendar month 2026-10-01..2026-10-31', () => {
+  const p = getThisMonth(OCT_25_2026);
+  assert.equal(p.fromDate, '2026-10-01');
+  assert.equal(p.toDate,   '2026-10-31');
+  assert.equal(p.fromDateTally, '20261001');
+  assert.equal(p.toDateTally,   '20261031');
+});
+
+test('Last Month on 2026-10-25 is 2026-09-01..2026-09-30', () => {
+  const p = getLastMonth(OCT_25_2026);
+  assert.equal(p.fromDate, '2026-09-01');
+  assert.equal(p.toDate,   '2026-09-30');
+  assert.equal(p.toDateTally, '20260930');
+});
+
+test('outgoing XML carries exactly the requested dates for Oct and Sep 2026', () => {
+  for (const p of [getThisMonth(OCT_25_2026), getLastMonth(OCT_25_2026)]) {
+    const xml = buildReportRequest(REPORT_ID_PROFIT_AND_LOSS, p.fromDateTally, p.toDateTally);
+    assert.ok(xml.includes(`<SVFROMDATE type="Date">${p.fromDateTally}</SVFROMDATE>`));
+    assert.ok(xml.includes(`<SVTODATE type="Date">${p.toDateTally}</SVTODATE>`));
+  }
+});
+
+test('historical month with usable data: 2020-12-01..2020-12-31 passes through unchanged', () => {
+  const p = fromExplicitDates('2020-12-01', '2020-12-31');
+  assert.equal(p.fromDateTally, '20201201');
+  assert.equal(p.toDateTally,   '20201231');
+});
+
+test('every 30-day month end is a valid calendar range', () => {
+  for (const [m, d] of [['04', '30'], ['06', '30'], ['09', '30'], ['11', '30']]) {
+    const p = fromExplicitDates(`2021-${m}-01`, `2021-${m}-${d}`);
+    assert.equal(p.toDate, `2021-${m}-${d}`);
+  }
+  assert.throws(() => fromExplicitDates('2021-04-01', '2021-04-31'));
+});
+
+test('February: 28 days in 2021, 29 in 2024, both accepted; invalid days rejected', () => {
+  assert.equal(fromExplicitDates('2021-02-01', '2021-02-28').toDate, '2021-02-28');
+  assert.equal(fromExplicitDates('2024-02-01', '2024-02-29').toDate, '2024-02-29');
+  assert.throws(() => fromExplicitDates('2021-02-01', '2021-02-29'));
+  assert.equal(getLastMonth(new Date(2021, 2, 15)).toDate, '2021-02-28');
+  assert.equal(getLastMonth(new Date(2024, 2, 15)).toDate, '2024-02-29');
+});
+
+test('February month-end ranges stay valid', () => {
+  const feb = fromExplicitDates('2021-02-01', '2021-02-28');
+  assert.equal(feb.fromDate, '2021-02-01');
+  assert.equal(feb.toDate,   '2021-02-28');
+});
+
+test('a full financial year is a valid range', () => {
+  const fy = fromExplicitDates('2020-04-01', '2021-03-31');
+  assert.equal(fy.label, '2020-04-01 to 2021-03-31');
+});

@@ -23,8 +23,9 @@ function stored(
   isGroupTotal: boolean,
   rawAmount: string | null,
   amount: string | null = rawAmount,
+  guid: string | null = null,
 ): StoredLine {
-  return { lineOrder, lineLabel, isGroupTotal, amountField: 'BSMAINAMT', rawAmount, amount };
+  return { lineOrder, lineLabel, isGroupTotal, amountField: 'BSMAINAMT', rawAmount, amount, guid };
 }
 
 function live(
@@ -32,8 +33,9 @@ function live(
   lineLabel: string,
   isGroupTotal: boolean,
   rawAmount: string | null,
+  guid: string | null = null,
 ): RawReportLine {
-  return { lineOrder, lineLabel, isGroupTotal, amountField: 'BSMAINAMT', rawAmount };
+  return { lineOrder, lineLabel, isGroupTotal, amountField: 'BSMAINAMT', rawAmount, guid };
 }
 
 // ── normalizeDecimal ──────────────────────────────────────────────────────────
@@ -126,9 +128,9 @@ test('amountsMatch: stored negative, live positive → false', () => {
 
 // ── compareLines — PASS ───────────────────────────────────────────────────────
 
-test('compareLines: empty stored and empty live → PASS, zero counts', () => {
+test('compareLines: empty stored and empty live → INCONCLUSIVE, zero counts', () => {
   const result = compareLines([], []);
-  assert.equal(result.status,      'PASS');
+  assert.equal(result.status,      'INCONCLUSIVE');
   assert.equal(result.matched,     0);
   assert.equal(result.mismatches,  0);
   assert.equal(result.onlyInDb,    0);
@@ -160,13 +162,13 @@ test('compareLines: null amounts on both sides → NULL_MATCH, not MATCH', () =>
   const s = [stored(1, 'Travelling Expenses', false, null, null)];
   const l = [live  (1, 'Travelling Expenses', false, null)];
   const result = compareLines(s, l);
-  assert.equal(result.status,      'PASS');
+  assert.equal(result.status,      'INCONCLUSIVE'); // nothing numeric compared
   assert.equal(result.matched,     0); // no numeric match
   assert.equal(result.nullMatches, 1); // one null-to-null
   assert.equal(result.details[0].result, 'NULL_MATCH');
 });
 
-test('compareLines: null-null → PASS with matched=0; non-null match → matched=1', () => {
+test('compareLines: one stock-line match plus a blank section total → INCONCLUSIVE (known Oct 2026 shape)', () => {
   // One line with actual amounts, one line with both absent.
   const s = [
     stored(1, 'Opening Stock',       false, '626347.73', '626347.73'),
@@ -177,7 +179,9 @@ test('compareLines: null-null → PASS with matched=0; non-null match → matche
     live(2, 'Sales Accounts',   true,  null),
   ];
   const result = compareLines(s, l);
-  assert.equal(result.status,      'PASS');
+  assert.equal(result.status,      'INCONCLUSIVE'); // a detail/stock line is not activity evidence
+  assert.equal(result.activityMatches, 0);
+  assert.match(result.inconclusiveReason!, /section total/);
   assert.equal(result.matched,     1); // Opening Stock
   assert.equal(result.nullMatches, 1); // Sales Accounts
   assert.equal(result.mismatches,  0);
@@ -185,7 +189,7 @@ test('compareLines: null-null → PASS with matched=0; non-null match → matche
   assert.equal(result.details.find((d) => d.lineLabel === 'Sales Accounts')!.result, 'NULL_MATCH');
 });
 
-test('compareLines: all lines null-null → PASS, matched=0, nullMatches=N', () => {
+test('compareLines: all lines null-null → INCONCLUSIVE, matched=0, nullMatches=N', () => {
   const s = [
     stored(1, 'Sales Accounts',   true, null, null),
     stored(2, 'Cost of Sales',    true, null, null),
@@ -197,7 +201,7 @@ test('compareLines: all lines null-null → PASS, matched=0, nullMatches=N', () 
     live(3, 'Direct Expenses', true, null),
   ];
   const result = compareLines(s, l);
-  assert.equal(result.status,      'PASS');
+  assert.equal(result.status,      'INCONCLUSIVE');
   assert.equal(result.matched,     0);
   assert.equal(result.nullMatches, 3);
   assert.equal(result.mismatches,  0);
@@ -448,4 +452,157 @@ test('compareLines: storedAmount uses raw_amount (verbatim), not DB amount', () 
   // Audit field uses raw_amount verbatim
   assert.equal(result.details[0].storedAmount, ' 100.50 ');
   assert.equal(result.details[0].liveAmount,   '100.5');
+});
+
+// ── PASS requires a numeric match; zero is not NULL ──────────────────────────
+
+test('compareLines: genuine zero on both sides is a numeric MATCH but not activity → INCONCLUSIVE', () => {
+  const result = compareLines(
+    [stored(1, 'Direct Expenses', true, '0.00')],
+    [live  (1, 'Direct Expenses', true, '0')],
+  );
+  assert.equal(result.status,  'INCONCLUSIVE');
+  assert.equal(result.matched, 1);       // counted as a numeric match, distinct from NULL
+  assert.equal(result.activityMatches, 0);
+  assert.equal(result.nullMatches, 0);
+});
+
+test('compareLines: a matching non-zero section total is enough for PASS (no fixed N)', () => {
+  const result = compareLines(
+    [stored(1, 'Sales Accounts', true, '687109.40'), stored(2, 'Indirect Incomes', true, null, null)],
+    [live  (1, 'Sales Accounts', true, '687109.40'), live  (2, 'Indirect Incomes', true, null)],
+  );
+  assert.equal(result.status, 'PASS');
+  assert.equal(result.matched, 1);
+  assert.equal(result.activityMatches, 1);
+  assert.equal(result.nullMatches, 1);
+});
+
+test('compareLines: comma-formatted live amount matches the plain stored value', () => {
+  const result = compareLines(
+    [stored(1, 'Sales Accounts', true, '1234.00', '1234.00')],
+    [live  (1, 'Sales Accounts', true, '1,234.00')],
+  );
+  assert.equal(result.status, 'PASS');
+  assert.equal(result.details[0].liveAmount, '1,234.00'); // verbatim kept for audit
+});
+
+test('compareLines: stored NULL vs live zero → MISMATCH (NULL is not zero)', () => {
+  const result = compareLines(
+    [stored(1, 'Direct Expenses', true, null, null)],
+    [live  (1, 'Direct Expenses', true, '0.00')],
+  );
+  assert.equal(result.status, 'FAIL');
+  assert.equal(result.details[0].result, 'MISMATCH');
+});
+
+test('compareLines: stored zero vs live NULL → MISMATCH (NULL is not zero)', () => {
+  const result = compareLines(
+    [stored(1, 'Direct Expenses', true, '0.00')],
+    [live  (1, 'Direct Expenses', true, null)],
+  );
+  assert.equal(result.status, 'FAIL');
+  assert.equal(result.details[0].result, 'MISMATCH');
+});
+
+test('compareLines: +x vs -x → MISMATCH', () => {
+  const result = compareLines(
+    [stored(1, 'Closing Stock', false, '704071.00')],
+    [live  (1, 'Closing Stock', false, '-704071.00')],
+  );
+  assert.equal(result.status, 'FAIL');
+});
+
+test('compareLines: blank-to-blank lines never make a PASS, even with many of them', () => {
+  const s = Array.from({ length: 6 }, (_, i) => stored(i + 1, `Line ${i}`, true, null, null));
+  const l = Array.from({ length: 6 }, (_, i) => live  (i + 1, `Line ${i}`, true, null));
+  const result = compareLines(s, l);
+  assert.equal(result.status, 'INCONCLUSIVE');
+  assert.equal(result.matched, 0);
+  assert.equal(result.nullMatches, 6);
+});
+
+test('compareLines: section-total match plus blanks → PASS; a missing line still FAILs', () => {
+  const s = [stored(1, 'Sales Accounts', true, '500.00'), stored(2, 'Indirect Incomes', true, null, null)];
+  assert.equal(compareLines(s, [live(1, 'Sales Accounts', true, '500.00'), live(2, 'Indirect Incomes', true, null)]).status, 'PASS');
+  const missing = compareLines(s, [live(1, 'Sales Accounts', true, '500.00')]);
+  assert.equal(missing.status, 'FAIL');
+  assert.equal(missing.onlyInDb, 1);
+});
+
+// ── compareLines — chart-of-accounts GUID identity ───────────────────────────
+
+test('compareLines: same label, different guid → NOT the same line (guid overrides label)', () => {
+  // Two different real ledgers that happen to share a display name and, coincidentally,
+  // the same amount. Label-only matching would wrongly call this a MATCH.
+  const s = [stored(3, 'Interest', false, '150.00', '150.00', 'guid-A')];
+  const l = [live  (3, 'Interest', false, '150.00', 'guid-B')];
+  const result = compareLines(s, l);
+  assert.equal(result.status, 'FAIL');
+  assert.equal(result.onlyInDb, 1);
+  assert.equal(result.onlyInTally, 1);
+  assert.equal(result.matched, 0);
+});
+
+test('compareLines: same guid, different label → MATCH with renamedTo set, not a false add/remove', () => {
+  // isGroupTotal: true so the match also counts as PASS-qualifying activity evidence.
+  const s = [stored(1, 'Office Rent', true, '500.00', '500.00', 'guid-1')];
+  const l = [live  (1, 'Rent Expense', true, '500.00', 'guid-1')];
+  const result = compareLines(s, l);
+  assert.equal(result.status, 'PASS');
+  assert.equal(result.details[0].result, 'MATCH');
+  assert.equal(result.details[0].renamedTo, 'Rent Expense');
+});
+
+test('compareLines: same guid, different label, AND different amount → MISMATCH with renamedTo set', () => {
+  const s = [stored(1, 'Office Rent', false, '500.00', '500.00', 'guid-1')];
+  const l = [live  (1, 'Rent Expense', false, '550.00', 'guid-1')];
+  const result = compareLines(s, l);
+  assert.equal(result.details[0].result, 'MISMATCH');
+  assert.equal(result.details[0].renamedTo, 'Rent Expense');
+});
+
+test('compareLines: guid on one side only (other unresolved) → never matched by identity, even with identical label and amount', () => {
+  const s = [stored(1, 'Interest', false, '100.00', '100.00', 'guid-1')];
+  const l = [live  (1, 'Interest', false, '100.00', null)]; // unresolved against the live chart
+  const result = compareLines(s, l);
+  assert.equal(result.onlyInDb, 1);
+  assert.equal(result.onlyInTally, 1);
+  assert.equal(result.matched, 0);
+});
+
+test('compareLines: two different real ledgers (different guids) colliding at the same lineOrder → separate ONLY_IN_DB/ONLY_IN_TALLY, never a false STRUCTURAL_CHANGE', () => {
+  const s = [stored(5, 'Ledger A', false, '200.00', '200.00', 'guid-A')];
+  const l = [live  (5, 'Ledger B', false, '300.00', 'guid-B')];
+  const result = compareLines(s, l);
+  assert.equal(result.details.some((d) => d.result === 'STRUCTURAL_CHANGE'), false);
+  assert.equal(result.onlyInDb, 1);
+  assert.equal(result.onlyInTally, 1);
+});
+
+test('compareLines: no guid on either side at the same lineOrder → still inferred as STRUCTURAL_CHANGE (unchanged fallback behaviour)', () => {
+  const s = [stored(5, 'Ledger A', false, '200.00', '200.00')];
+  const l = [live  (5, 'Ledger B', false, '300.00')];
+  const result = compareLines(s, l);
+  const sc = result.details.find((d) => d.result === 'STRUCTURAL_CHANGE');
+  assert.ok(sc, 'expected STRUCTURAL_CHANGE when neither side has a chart guid');
+  assert.equal(sc!.liveLineLabel, 'Ledger B');
+});
+
+test('compareLines: duplicate label group each side resolved to its own guid → paired by identity, not by rank', () => {
+  // Two "Interest" ledgers that swap which one Tally lists first — the exact scenario
+  // where rank-based pairing would misfire. GUID identity sidesteps it entirely.
+  // isGroupTotal: true so both matches also count as PASS-qualifying activity evidence.
+  const s = [
+    stored(3, 'Interest', true, '200.00', '200.00', 'guid-A'),
+    stored(7, 'Interest', true, '500.00', '500.00', 'guid-B'),
+  ];
+  const l = [
+    live(3, 'Interest', true, '500.00', 'guid-B'), // guid-B now listed first
+    live(9, 'Interest', true, '200.00', 'guid-A'), // guid-A now listed second
+  ];
+  const result = compareLines(s, l);
+  assert.equal(result.status, 'PASS');
+  assert.equal(result.matched, 2);
+  assert.equal(result.mismatches, 0);
 });

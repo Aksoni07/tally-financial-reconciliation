@@ -1,36 +1,17 @@
-/**
- * Tally HTTP client.
- *
- * Sends an XML export request to TallyPrime's built-in HTTP server and
- * returns the raw request and response strings for storage and parsing.
- *
- * Injectable fetch
- * ────────────────
- * The `fetchFn` option accepts any function with the same signature as the
- * global `fetch`.  In production the global fetch is used (Node.js v18+).
- * In tests a mock is passed in — no network traffic, no Tally required.
- *
- * Timeout
- * ───────
- * An AbortController is created for every request.  If Tally does not
- * respond within `timeoutMs` (default 30 s) the controller aborts the
- * request and TallyConnectionError is thrown.
- */
-
 import dotenv from 'dotenv';
-import { buildReportRequest } from './requests';
+import { buildReportRequest, buildCompanyListRequest } from './requests';
 import { TallyConnectionError, TallyResponseError } from './types';
 
 dotenv.config();
 
 export interface FetchReportOptions {
-  /** Tally host. Defaults to TALLY_HOST env var, then 'localhost'. */
+  
   host?: string;
-  /** Tally port. Defaults to TALLY_PORT env var, then 9000. */
+ 
   port?: number;
-  /** Request timeout in ms. Defaults to 30 000. */
+
   timeoutMs?: number;
-  /** Injected fetch implementation. Defaults to global fetch. */
+  
   fetchFn?: typeof fetch;
 }
 
@@ -39,16 +20,26 @@ export interface RawReportData {
   rawResponse: string;
 }
 
-/**
- * POST an XML export request to Tally and return the raw request/response.
- *
- * @throws TallyConnectionError  Network failure, DNS error, or timeout.
- * @throws TallyResponseError    HTTP status outside 2xx range.
- */
+
 export async function fetchRawReport(
   reportId: string,
   fromDate: string,
   toDate: string,
+  options: FetchReportOptions = {},
+): Promise<RawReportData> {
+  return postRawRequest(buildReportRequest(reportId, fromDate, toDate), options);
+}
+
+
+export async function fetchCompanyList(
+  options: FetchReportOptions = {},
+): Promise<RawReportData> {
+  return postRawRequest(buildCompanyListRequest(), options);
+}
+
+
+export async function postRawRequest(
+  rawRequest: string,
   options: FetchReportOptions = {},
 ): Promise<RawReportData> {
   const host      = options.host      ?? process.env.TALLY_HOST ?? 'localhost';
@@ -56,7 +47,6 @@ export async function fetchRawReport(
   const timeoutMs = options.timeoutMs ?? 30_000;
   const fetchFn   = options.fetchFn   ?? fetch;
 
-  const rawRequest = buildReportRequest(reportId, fromDate, toDate);
   const url        = `http://${host}:${port}`;
 
   const controller = new AbortController();

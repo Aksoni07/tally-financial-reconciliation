@@ -27,6 +27,10 @@ import {
   createPendingSnapshot,
   finalizeSnapshot,
   failSnapshot,
+  findOkSnapshot,
+  listSnapshots,
+  listSnapshotCompanies,
+  getSnapshotById,
 } from '../../src/extract/store';
 import { RawReportLine } from '../../src/tally/types';
 
@@ -215,10 +219,20 @@ test('finalizeSnapshot: UPDATE sets status=OK and stores rawResponse', async () 
   const vals = updateQuery!.values as unknown[];
   assert.equal(vals[0], 99);           // snapshot id
   assert.equal(vals[1], rawResponse);  // raw_response
-  assert.ok(
-    updateQuery!.text.includes("'OK'") || (updateQuery!.text.includes('OK')),
-    `UPDATE should set status to OK, got: ${updateQuery!.text}`,
-  );
+  assert.equal(vals[2], 'OK');          // status defaults to OK
+  assert.equal(vals[3], 'UNVERIFIED');  // period is never claimed as verified
+  assert.equal(vals[5], null);          // no error_message on OK
+});
+
+test('finalizeSnapshot: NO_DATA outcome is written with its reason, not OK', async () => {
+  const { pool, queries } = createMockPool(new Array(6).fill([]));
+  await finalizeSnapshot(pool, 99, SAMPLE_LINES, '<raw/>', {
+    status: 'NO_DATA', periodStatus: 'UNVERIFIED', periodNote: 'note', message: 'all blank',
+  });
+  const vals = queries.find((q) => q.text.includes('UPDATE report_snapshots'))!.values as unknown[];
+  assert.equal(vals[2], 'NO_DATA');
+  assert.equal(vals[4], 'note');
+  assert.equal(vals[5], 'all blank');
 });
 
 test('finalizeSnapshot: commits transaction', async () => {
@@ -296,4 +310,129 @@ test('failSnapshot: stores null rawResponse when not available', async () => {
   await failSnapshot(pool, 77, 'ECONNREFUSED', null);
   const vals = queries[0].values as unknown[];
   assert.equal(vals[2], null);
+});
+
+// ── finalizeSnapshot with detail lines ───────────────────────────────────────
+
+test('finalizeSnapshot: detail lines are inserted after summary lines and before the UPDATE', async () => {
+  const { pool, queries } = createMockPool(new Array(12).fill([]));
+  await finalizeSnapshot(pool, 99, SAMPLE_LINES, '<raw/>', undefined, [
+    { detailOrder: 1, parentLineOrder: 1, parentLabel: 'Gross Profit b/f', lineLabel: 'Ledger A', rawLabel: 'Ledger A\r\n', amountField: 'BSSUBAMT', rawAmount: '1,234.50' },
+    { detailOrder: 2, parentLineOrder: 1, parentLabel: 'Gross Profit b/f', lineLabel: 'Ledger B', rawLabel: 'Ledger B', amountField: 'BSSUBAMT', rawAmount: null },
+  ]);
+  const texts = queries.map((q) => q.text);
+  const detIdx = texts.map((t, i) => (t.includes('INSERT INTO report_detail_lines') ? i : -1)).filter((i) => i >= 0);
+  assert.equal(detIdx.length, 2);
+  const lastLine = texts.map((t, i) => (t.includes('INSERT INTO report_lines') ? i : -1)).filter((i) => i >= 0).pop()!;
+  assert.ok(detIdx[0] > lastLine);
+  assert.ok(texts.findIndex((t) => t.includes('UPDATE report_snapshots')) > detIdx[1]);
+  const a = queries[detIdx[0]].values as unknown[];
+  assert.deepEqual(a, [99, 1, 1, 'Gross Profit b/f', 'Ledger A', 'Ledger A\r\n', 'BSSUBAMT', '1,234.50', '1234.50']);
+  const b = queries[detIdx[1]].values as unknown[];
+  assert.deepEqual([b[7], b[8]], [null, null]);
+});
+
+test('finalizeSnapshot: without detail lines no detail insert is issued', async () => {
+  const { pool, queries } = createMockPool(new Array(6).fill([]));
+  await finalizeSnapshot(pool, 99, SAMPLE_LINES, '<raw/>');
+  assert.equal(queries.some((q) => q.text.includes('report_detail_lines')), false);
+});
+
+// ── findOkSnapshot ────────────────────────────────────────────────────────────
+
+test('findOkSnapshot: returns the matching snapshot when one exists', async () => {
+  const { pool, queries } = createMockPool([
+    [{ id: 7, fetched_at: '2026-10-28 10:00:00' }],
+  ]);
+  const found = await findOkSnapshot(pool, {
+    companyName: 'Acme Trading Co',
+    reportType: 'PROFIT_AND_LOSS',
+    fromDate: '2024-04-01',
+    toDate: '2025-03-31',
+  });
+  assert.deepEqual(found, { id: 7, fetchedAt: '2026-10-28 10:00:00' });
+  assert.ok(queries[0].text.includes("status      = 'OK'"));
+  assert.deepEqual(queries[0].values, ['Acme Trading Co', 'PROFIT_AND_LOSS', '2024-04-01', '2025-03-31']);
+});
+
+test('findOkSnapshot: returns null when nothing matches', async () => {
+  const { pool } = createMockPool([[]]);
+  const found = await findOkSnapshot(pool, {
+    companyName: 'Acme Trading Co',
+    reportType: 'BALANCE_SHEET',
+    fromDate: '2024-04-01',
+    toDate: '2025-03-31',
+  });
+  assert.equal(found, null);
+});
+
+// ── listSnapshots ─────────────────────────────────────────────────────────────
+
+const SUMMARY_ROW = {
+  id: 57, company_name: 'Venkateshwara Traders', report_type: 'PROFIT_AND_LOSS',
+  from_date: '2021-01-01', to_date: '2021-01-31', period_label: '2021-01-01 to 2021-01-31',
+  fetched_at: '2026-10-28 10:00:00', status: 'OK', period_status: 'UNVERIFIED',
+};
+
+test('listSnapshots: returns summaries and the total count', async () => {
+  const { pool, queries } = createMockPool([
+    [{ count: '3' }],
+    [SUMMARY_ROW],
+  ]);
+  const result = await listSnapshots(pool, {}, 20, 0);
+  assert.equal(result.total, 3);
+  assert.deepEqual(result.snapshots, [{
+    id: 57, companyName: 'Venkateshwara Traders', reportType: 'PROFIT_AND_LOSS',
+    fromDate: '2021-01-01', toDate: '2021-01-31', periodLabel: '2021-01-01 to 2021-01-31',
+    fetchedAt: '2026-10-28 10:00:00', status: 'OK',
+  }]);
+  // No filters → no WHERE clause.
+  assert.ok(!queries[1].text.includes('WHERE'));
+});
+
+test('listSnapshots: applies company/reportType/status filters as parameterized conditions', async () => {
+  const { pool, queries } = createMockPool([[{ count: '0' }], []]);
+  await listSnapshots(pool, { companyName: 'Acme', reportType: 'BALANCE_SHEET', status: 'ERROR' }, 10, 5);
+  const text = queries[1].text;
+  assert.ok(text.includes('c.tally_name = $1'));
+  assert.ok(text.includes('rs.report_type = $2'));
+  assert.ok(text.includes('rs.status = $3'));
+  assert.deepEqual(queries[1].values, ['Acme', 'BALANCE_SHEET', 'ERROR', 10, 5]);
+});
+
+test('listSnapshots: orders by fetched_at descending (most recent first)', async () => {
+  const { pool, queries } = createMockPool([[{ count: '1' }], [SUMMARY_ROW]]);
+  await listSnapshots(pool);
+  assert.ok(queries[1].text.includes('ORDER BY rs.fetched_at DESC'));
+});
+
+// ── listSnapshotCompanies ────────────────────────────────────────────────────
+
+test('listSnapshotCompanies: returns distinct company names with stored snapshots', async () => {
+  const { pool } = createMockPool([
+    [{ name: 'Acme Trading Co' }, { name: 'Venkateshwara Traders' }],
+  ]);
+  const companies = await listSnapshotCompanies(pool);
+  assert.deepEqual(companies, ['Acme Trading Co', 'Venkateshwara Traders']);
+});
+
+// ── getSnapshotById ───────────────────────────────────────────────────────────
+
+test('getSnapshotById: excludes legacy period warnings from returned metadata', async () => {
+  const { pool, queries } = createMockPool([
+    [{ ...SUMMARY_ROW, period_note: 'legacy warning', error_message: null }],
+  ]);
+  const snapshot = await getSnapshotById(pool, 57);
+  assert.deepEqual(snapshot, {
+    id: 57, companyName: 'Venkateshwara Traders', reportType: 'PROFIT_AND_LOSS',
+    fromDate: '2021-01-01', toDate: '2021-01-31', periodLabel: '2021-01-01 to 2021-01-31',
+    fetchedAt: '2026-10-28 10:00:00', status: 'OK', errorMessage: null,
+  });
+  assert.deepEqual(queries[0].values, [57]);
+});
+
+test('getSnapshotById: returns null (not throw) for an id that does not exist', async () => {
+  const { pool } = createMockPool([[]]);
+  const snapshot = await getSnapshotById(pool, 99999);
+  assert.equal(snapshot, null);
 });

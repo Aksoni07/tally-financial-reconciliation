@@ -1,27 +1,3 @@
-/**
- * CLI entry point for report extraction.
- *
- * Usage:
- *   npm run extract -- --company "My Company" --period this-month
- *   npm run extract -- --company "My Company" --period last-month
- *   npm run extract -- --company "My Company" --from 2024-04-01 --to 2025-03-31
- *   npm run extract -- --company "My Company" --period this-month --report pl
- *   npm run extract -- --company "My Company" --period this-month --report bs
- *
- * Flags:
- *   --company <name>         Required. The TallyPrime company name.
- *   --period  this-month     Mutually exclusive with --from / --to.
- *             last-month
- *   --from    YYYY-MM-DD     Both required together; start of reporting period.
- *   --to      YYYY-MM-DD     End of reporting period.
- *   --report  pl | bs | both Optional. Default: both.
- *
- * IMPORTANT — company verification:
- *   TallyPrime does not return the active company name in report XML responses.
- *   This tool cannot verify which company is currently open in Tally.
- *   Always ensure the correct company is open in TallyPrime before running.
- */
-
 import dotenv from 'dotenv';
 import { pool, disconnect } from '../db/connection';
 import { extractReport } from '../extract/extract';
@@ -30,12 +6,11 @@ import { ReportType } from '../extract/store';
 
 dotenv.config();
 
-// ── Argument parsing ──────────────────────────────────────────────────────────
-
 interface CliArgs {
   company: string;
   period: Period;
   report: 'pl' | 'bs' | 'both';
+  detail: boolean;
 }
 
 export function parseArgs(argv: string[]): CliArgs {
@@ -55,13 +30,11 @@ export function parseArgs(argv: string[]): CliArgs {
     i++;
   }
 
-  // ── --company ────────────────────────────────────────────────────────────
   const company = args['company'];
   if (!company || company.trim() === '') {
     throw new Error('--company is required and must not be empty');
   }
 
-  // ── period resolution ────────────────────────────────────────────────────
   let period: Period;
   const periodFlag = args['period'];
   const fromFlag   = args['from'];
@@ -92,16 +65,18 @@ export function parseArgs(argv: string[]): CliArgs {
     );
   }
 
-  // ── --report ─────────────────────────────────────────────────────────────
   const reportFlag = (args['report'] ?? 'both') as string;
   if (reportFlag !== 'pl' && reportFlag !== 'bs' && reportFlag !== 'both') {
     throw new Error(`Unknown --report "${reportFlag}". Use: pl, bs, or both`);
   }
 
-  return { company, period, report: reportFlag };
-}
+  const detailFlag = (args['detail'] ?? 'yes') as string;
+  if (detailFlag !== 'yes' && detailFlag !== 'no') {
+    throw new Error(`Unknown --detail "${detailFlag}". Use: yes or no`);
+  }
 
-// ── Main ──────────────────────────────────────────────────────────────────────
+  return { company, period, report: reportFlag, detail: detailFlag === 'yes' };
+}
 
 async function main(): Promise<void> {
   const argv = process.argv.slice(2);
@@ -120,11 +95,12 @@ async function main(): Promise<void> {
     process.exit(1);
   }
 
-  const { company, period, report } = args;
+  const { company, period, report, detail } = args;
 
   console.log(`Company : ${company}`);
   console.log(`Period  : ${period.label}`);
   console.log(`Reports : ${report === 'both' ? 'P&L and Balance Sheet' : report.toUpperCase()}`);
+  console.log(`Detail  : ${detail ? 'yes (ledger/sub-group lines under each summary line)' : 'no (summary lines only)'}`);
   console.log();
   console.log(
     'NOTE: TallyPrime does not return the active company name in report ' +
@@ -148,10 +124,34 @@ async function main(): Promise<void> {
           companyName: company,
           period,
           pool,
+          detail,
         });
-        console.log(
-          `OK — ${result.lineCount} lines stored (snapshot #${result.snapshotId})`,
-        );
+        if (result.status === 'NO_DATA') {
+          console.log(
+            `NO DATA — all ${result.lineCount} amounts are blank; stored as ` +
+            `NO_DATA, not OK (snapshot #${result.snapshotId})`,
+          );
+          exitCode = 1;
+        } else {
+          console.log(
+            `OK — ${result.lineCount} lines stored (snapshot #${result.snapshotId}): ` +
+            `${result.numericCount} numeric, ${result.blankCount} blank (stored as NULL, not zero)`,
+          );
+        }
+        if (!result.activityEvidence) {
+          console.log('    WARNING: only stock/detail lines are numeric; no section total has an amount.');
+        }
+        if (detail) {
+          console.log(`    Detail lines stored: ${result.detailCount} (linked to their summary line; not added into the summary totals)`);
+          for (const m of result.detailMismatches) {
+            console.log(
+              `    NOTE: under "${m.parentLabel}" ` +
+              (m.childrenAllBlank ? 'every child line is blank' : `Tally's lines add up to ${m.childSum}`) +
+              ` but its total is ${m.parentAmount ?? 'blank'} (difference ${m.difference}); stored exactly ` +
+              'as Tally sent them. Tally totals can include stock-voucher effects that have no ledger lines (see README).',
+            );
+          }
+        }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         console.log(`FAILED — ${msg}`);
@@ -179,6 +179,7 @@ Flags:
   --period          this-month | last-month
   --from / --to     Explicit YYYY-MM-DD dates (use together; alternative to --period).
   --report          pl | bs | both  (default: both)
+  --detail          yes | no        (default: yes) also extract ledger / sub-group lines
 `.trim());
 }
 

@@ -1,59 +1,34 @@
-/**
- * Validation orchestrator — P&L only.
- *
- * Flow
- * ────
- *   1. Load the most recent OK snapshot for the given company + period.
- *      SnapshotNotFoundError propagates to the caller — no validation_runs
- *      row is written because there is nothing to validate against.
- *
- *   2. Load its stored lines from the database.
- *      A DB failure here also propagates without a validation_runs row;
- *      writing an ERROR row would require the same broken connection.
- *
- *   3. Fetch a fresh P&L from TallyPrime.
- *      On any error (TallyConnectionError, TallyResponseError, TallyParseError):
- *        → write validation_runs row with status='ERROR'
- *        → re-throw the original error
- *
- *   4. Empty live-report guard.
- *      If parseProfitAndLoss returns 0 lines but the stored snapshot has > 0
- *      lines, treat this as an error rather than silently marking every stored
- *      line as ONLY_IN_DB. TallyPrime does not return empty collections for
- *      valid P&L requests; 0 lines most likely indicates a misdirected or
- *      failed request.
- *      (In practice the current parser throws TallyParseError before returning
- *      an empty slice for any well-formed XML input. The guard is a defensive
- *      layer in case that behaviour ever changes.)
- *
- *   5. Compare stored lines against live lines (pure, cannot throw).
- *
- *   6. Write validation_runs row with PASS or FAIL status.
- *
- *   7. Return ValidationResult.
- *
- * Balance Sheet
- * ─────────────
- * Explicitly unsupported. The from_date semantics for Balance Sheet requests
- * have not been verified against a live Tally instance. Calling validateReport
- * with reportType='BALANCE_SHEET' throws UnsupportedReportTypeError immediately,
- * before any database or network I/O.
- */
-
 import { Pool } from 'pg';
-import { fetchRawReport, FetchReportOptions } from '../tally/client';
-import { parseProfitAndLoss } from '../tally/parser';
+import { fetchRawReport, postRawRequest, FetchReportOptions } from '../tally/client';
+import { parseReportWithDetail } from '../tally/detail_parser';
+import { parseProfitAndLoss, parseBalanceSheet } from '../tally/parser';
 import { TallyParseError } from '../tally/types';
-import { REPORT_ID_PROFIT_AND_LOSS } from '../tally/requests';
+import {
+  buildGroupCollectionRequest,
+  REPORT_ID_PROFIT_AND_LOSS,
+  REPORT_ID_BALANCE_SHEET,
+  ensureTallyDateParameterTypes,
+} from '../tally/requests';
+import { groupParentMap, parseGroups } from '../tally/chart_parser';
 import { ReportType } from '../extract/store';
-import { Period } from '../extract/periods';
-import { loadSnapshot, loadSnapshotLines } from './load';
+import { Period, toTallyDate } from '../extract/periods';
+import {
+  loadSnapshot, loadSnapshotById, loadSnapshotLines, loadSnapshotDetails, StoredLine, StoredDetailLine,
+  loadLinkedChartWindow, loadMatchedGroupLedgers,
+} from './load';
+import { RawReportLine } from '../tally/types';
+import { RawDetailLine } from '../tally/detail_parser';
 import { compareLines, CompareResult, LineDetail } from './compare';
 import { saveValidationRun } from './store';
+import { fetchLiveChart, resolveGroupGuid, resolveDetailLineGuid, GuidResolution } from './chart_resolve';
+import { stripSummaryLinePrefix } from '../extract/chart_group_match';
+
+const guidOf = (r: GuidResolution): string | null => (r.status === 'RESOLVED' ? r.guid : null);
 
 export interface ValidateOptions {
-  companyName:   string;
-  period:        Period;
+  snapshotId?:   number;
+  companyName?:  string;
+  period?:       Period;
   pool:          Pool;
   fetchOptions?: FetchReportOptions;
 }
@@ -61,85 +36,249 @@ export interface ValidateOptions {
 export interface ValidationResult {
   validationRunId: number;
   snapshotId:      number;
-  status:          'PASS' | 'FAIL' | 'ERROR';
-  /** Lines where both stored and live amounts are non-null and equal. */
+  validatedAt:     string;
+  status:          'PASS' | 'FAIL' | 'INCONCLUSIVE' | 'ERROR';
   matched:         number;
-  /** Lines where both stored and live amounts are null (consistent absence). */
   nullMatches:     number;
+  activityMatches: number;
+  inconclusiveReason?: string;
   mismatches:      number;
   onlyInDb:        number;
   onlyInTally:     number;
   details:         LineDetail[];
+  detail?:         DetailValidation;
 }
 
-export class UnsupportedReportTypeError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = 'UnsupportedReportTypeError';
-    Object.setPrototypeOf(this, UnsupportedReportTypeError.prototype);
-  }
+export interface DetailValidation {
+  matched:     number;
+  nullMatches: number;
+  mismatches:  number;
+  onlyInDb:    number;
+  onlyInTally: number;
+  lines:       LineDetail[];
 }
+
+const detailLabel = (parent: string, child: string): string => `${parent} › ${child}`;
+
+const storedDetailAsLine = (d: StoredDetailLine): StoredLine => ({
+  lineOrder:    d.detailOrder,
+  lineLabel:    detailLabel(d.parentLabel, d.lineLabel),
+  isGroupTotal: false,
+  amountField:  d.amountField,
+  rawAmount:    d.rawAmount,
+  amount:       d.amount,
+  guid:         d.guid,
+});
+
+const liveDetailAsLine = (d: RawDetailLine): RawReportLine => ({
+  lineOrder:    d.detailOrder,
+  lineLabel:    detailLabel(d.parentLabel, d.lineLabel),
+  isGroupTotal: false,
+  amountField:  d.amountField,
+  rawAmount:    d.rawAmount,
+  guid:         d.guid,
+});
 
 export async function validateReport(
-  reportType: ReportType,
+  reportType: ReportType | undefined,
   opts: ValidateOptions,
 ): Promise<ValidationResult> {
-  const { companyName, period, pool, fetchOptions } = opts;
+  const { pool, fetchOptions, snapshotId: requestedSnapshotId } = opts;
 
-  if (reportType !== 'PROFIT_AND_LOSS') {
-    throw new UnsupportedReportTypeError(
-      `Validation of ${reportType} is not yet supported. ` +
-      'Balance Sheet date semantics have not been verified against a live ' +
-      'Tally instance.',
+  // exact id if given, else the latest OK one for company+period (CLI path)
+  let snapshotId: number;
+  let effectiveReportType: ReportType;
+  let effectiveCompanyName: string;
+  let rawRequest: string | null;
+  let fromDateTally: string;
+  let toDateTally: string;
+
+  if (requestedSnapshotId !== undefined) {
+    const snap = await loadSnapshotById(pool, requestedSnapshotId);
+    if (reportType !== undefined && reportType !== snap.reportType) {
+      throw new Error(
+        `Requested report type ${reportType} does not match snapshot ` +
+        `#${requestedSnapshotId}'s actual report type ${snap.reportType}.`,
+      );
+    }
+    snapshotId          = snap.snapshotId;
+    effectiveReportType = snap.reportType;
+    effectiveCompanyName = snap.companyName;
+    rawRequest           = snap.rawRequest;
+    fromDateTally        = toTallyDate(snap.fromDate);
+    toDateTally          = toTallyDate(snap.toDate);
+  } else {
+    if (reportType === undefined) {
+      throw new Error('validateReport: reportType is required when snapshotId is not given.');
+    }
+    if (opts.companyName === undefined || opts.period === undefined) {
+      throw new Error('validateReport: companyName and period are required when snapshotId is not given.');
+    }
+    effectiveReportType = reportType;
+    effectiveCompanyName = opts.companyName;
+    const loaded = await loadSnapshot(
+      pool, opts.companyName, reportType, opts.period.fromDate, opts.period.toDate,
     );
+    snapshotId    = loaded.snapshotId;
+    rawRequest    = loaded.rawRequest;
+    fromDateTally = opts.period.fromDateTally;
+    toDateTally   = opts.period.toDateTally;
   }
 
-  // Steps 1–2: load snapshot and stored lines.
-  // Errors here propagate without a validation_runs row.
-  const { snapshotId } = await loadSnapshot(
-    pool, companyName, reportType, period.fromDate, period.toDate,
-  );
+  const isPl = effectiveReportType === 'PROFIT_AND_LOSS';
+  const reportId = isPl ? REPORT_ID_PROFIT_AND_LOSS : REPORT_ID_BALANCE_SHEET;
+  const parse    = isPl ? parseProfitAndLoss : parseBalanceSheet;
+
   const storedLines = await loadSnapshotLines(pool, snapshotId);
 
-  // Steps 3–6 are wrapped: any failure produces an ERROR validation_runs row.
+  const hasDetail = rawRequest !== null && rawRequest.includes('<EXPLODEFLAG>');
+  let storedDetails = hasDetail ? await loadSnapshotDetails(pool, snapshotId) : [];
+  let detailResult: DetailValidation | null = null;
+
   let compareResult: CompareResult | null = null;
   let caughtError:   unknown              = null;
 
   try {
-    // Step 3: Fetch live P&L from Tally.
-    const { rawResponse } = await fetchRawReport(
-      REPORT_ID_PROFIT_AND_LOSS,
-      period.fromDateTally,
-      period.toDateTally,
-      fetchOptions ?? {},
-    );
+    const { rawResponse } = rawRequest !== null
+      ? await postRawRequest(ensureTallyDateParameterTypes(rawRequest), fetchOptions ?? {})
+      : await fetchRawReport(
+          reportId,
+          fromDateTally,
+          toDateTally,
+          fetchOptions ?? {},
+        );
 
-    const liveLines = parseProfitAndLoss(rawResponse);
+    let liveLines: RawReportLine[];
+    let liveDetails: RawDetailLine[] = [];
+    if (hasDetail) {
+      let groupParents: ReadonlyMap<string, string | null> | undefined;
+      if (effectiveReportType === 'BALANCE_SHEET') {
+        const groupsRequest = buildGroupCollectionRequest(effectiveCompanyName);
+        const groupsResponse = await postRawRequest(groupsRequest, fetchOptions ?? {});
+        groupParents = groupParentMap(parseGroups(groupsResponse.rawResponse));
+      }
+      const parsed = parseReportWithDetail(rawResponse, effectiveReportType, groupParents);
+      liveLines = parsed.summary;
+      liveDetails = parsed.details;
+    } else {
+      liveLines = parse(rawResponse);
+    }
 
-    // Step 4: Empty live-report guard.
     if (liveLines.length === 0 && storedLines.length > 0) {
       throw new TallyParseError(
-        `Live P&L returned 0 lines but snapshot #${snapshotId} has ` +
+        `Live ${isPl ? 'P&L' : 'Balance Sheet'} returned 0 lines but snapshot #${snapshotId} has ` +
         `${storedLines.length} stored line(s). ` +
         'This likely indicates a failed or misdirected request — treating ' +
         'as an error rather than marking all stored lines as ONLY_IN_DB.',
       );
     }
 
-    // Step 5: Compare (pure, cannot throw).
+    // Only fetch the live chart when the stored snapshot has chart-of-accounts matches to compare.
+    const hasChartLink = storedLines.some((s) => s.guid !== null) || storedDetails.some((d) => d.guid !== null);
+    if (hasChartLink) {
+      const liveChart = await fetchLiveChart(effectiveCompanyName, fromDateTally, toDateTally, fetchOptions ?? {});
+      liveLines = liveLines.map((l) => ({
+        ...l,
+
+        guid: (l.isGroupTotal || l.amountField === 'PLSUBAMT')
+          ? guidOf(resolveGroupGuid(stripSummaryLinePrefix(l.lineLabel), liveChart))
+          : null,
+      }));
+      if (hasDetail) {
+        liveDetails = liveDetails.map((d) => ({
+          ...d,
+          guid: guidOf(resolveDetailLineGuid(d.lineLabel, d.parentLabel, liveChart)),
+        }));
+
+        
+        const linesNeedingChartLedgerDetail = storedLines.filter((s) =>
+          s.guid !== null && !storedDetails.some((d) => d.parentLineOrder === s.lineOrder),
+        );
+        if (linesNeedingChartLedgerDetail.length > 0) {
+          const chartWindow = await loadLinkedChartWindow(pool, snapshotId);
+          if (chartWindow && chartWindow.balanceFromDate !== null && chartWindow.balanceToDate !== null) {
+            const matchedGroupLedgers = await loadMatchedGroupLedgers(pool, snapshotId);
+
+            const sameWindow =
+              toTallyDate(chartWindow.balanceFromDate) === fromDateTally &&
+              toTallyDate(chartWindow.balanceToDate) === toDateTally;
+            const ledgerChart = sameWindow
+              ? liveChart
+              : await fetchLiveChart(
+                  effectiveCompanyName,
+                  toTallyDate(chartWindow.balanceFromDate),
+                  toTallyDate(chartWindow.balanceToDate),
+                  fetchOptions ?? {},
+                );
+
+            for (const s of linesNeedingChartLedgerDetail) {
+              const ledgers = matchedGroupLedgers.get(s.guid as string) ?? [];
+              const parentName = stripSummaryLinePrefix(s.lineLabel);
+              for (const ledger of ledgers) {
+                storedDetails = [...storedDetails, {
+                  detailOrder:     storedDetails.length + 1,
+                  parentLineOrder: s.lineOrder,
+                  parentLabel:     s.lineLabel,
+                  lineLabel:       ledger.name,
+                  rawLabel:        ledger.name,
+                  amountField:     'CHARTLEDGERCLOSING',
+                  rawAmount:       ledger.closingBalance,
+                  amount:          ledger.closingBalance,
+                  guid:            ledger.guid,
+                }];
+                const resolution = resolveDetailLineGuid(ledger.name, parentName, ledgerChart);
+
+                if (resolution.status === 'RESOLVED') {
+                  const liveLedger = ledgerChart.ledgers.find((l) => l.guid === resolution.guid);
+                  liveDetails = [...liveDetails, {
+                    detailOrder:     liveDetails.length + 1,
+                    parentLineOrder: s.lineOrder,
+                    parentLabel:     s.lineLabel,
+                    lineLabel:       ledger.name,
+                    rawLabel:        ledger.name,
+                    amountField:     'CHARTLEDGERCLOSING',
+                    rawAmount:       liveLedger?.closingBalance ?? null,
+                    guid:            resolution.guid,
+                  }];
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
     compareResult = compareLines(storedLines, liveLines);
+
+    if (hasDetail) {
+      const d = compareLines(
+        storedDetails.map(storedDetailAsLine),
+        liveDetails.map(liveDetailAsLine),
+      );
+      detailResult = {
+        matched:     d.matched,
+        nullMatches: d.nullMatches,
+        mismatches:  d.mismatches,
+        onlyInDb:    d.onlyInDb,
+        onlyInTally: d.onlyInTally,
+        lines:       d.details.map((x) => ({ ...x, level: 'DETAIL' as const })),
+      };
+      // Any detail difference fails the run, even if the summary matches.
+      if (d.mismatches + d.onlyInDb + d.onlyInTally > 0 && compareResult.status !== 'FAIL') {
+        compareResult = { ...compareResult, status: 'FAIL', inconclusiveReason: undefined };
+      }
+    }
 
   } catch (err) {
     caughtError = err;
   }
 
-  // Step 6: Persist.
   const errorMessage = caughtError !== null
     ? (caughtError instanceof Error ? caughtError.message : String(caughtError))
     : null;
 
-  const validationRunId = await saveValidationRun(
-    pool, snapshotId, compareResult, errorMessage,
+  const { id: validationRunId, runAt: validatedAt } = await saveValidationRun(
+    pool, snapshotId, compareResult, errorMessage, detailResult,
   );
 
   if (caughtError !== null) {
@@ -149,12 +288,16 @@ export async function validateReport(
   return {
     validationRunId,
     snapshotId,
+    validatedAt,
     status:      compareResult!.status,
     matched:     compareResult!.matched,
     nullMatches: compareResult!.nullMatches,
+    activityMatches:    compareResult!.activityMatches,
+    inconclusiveReason: compareResult!.inconclusiveReason,
     mismatches:  compareResult!.mismatches,
     onlyInDb:    compareResult!.onlyInDb,
     onlyInTally: compareResult!.onlyInTally,
     details:     compareResult!.details,
+    ...(detailResult ? { detail: detailResult } : {}),
   };
 }

@@ -180,10 +180,9 @@ test('extractReport P&L: UPDATE sets status=OK after successful parse', async ()
     fetchOptions: { fetchFn: mockOk(plXml) },
   });
 
-  const updateQuery = queries.find(
-    (q) => q.text.includes('UPDATE report_snapshots') && q.text.includes('OK'),
-  );
-  assert.ok(updateQuery, 'UPDATE with status=OK not found');
+  const updateQuery = queries.find((q) => q.text.includes('UPDATE report_snapshots'));
+  assert.ok(updateQuery, 'final UPDATE not found');
+  assert.equal((updateQuery!.values as unknown[])[2], 'OK');
 });
 
 test('extractReport P&L: stores rawResponse in OK update', async () => {
@@ -197,10 +196,8 @@ test('extractReport P&L: stores rawResponse in OK update', async () => {
     fetchOptions: { fetchFn: mockOk(plXml) },
   });
 
-  const updateQuery = queries.find(
-    (q) => q.text.includes('UPDATE report_snapshots') && q.text.includes('OK'),
-  );
-  assert.ok(updateQuery, 'UPDATE with status=OK not found');
+  const updateQuery = queries.find((q) => q.text.includes('UPDATE report_snapshots'));
+  assert.ok(updateQuery, 'final UPDATE not found');
   const vals = updateQuery!.values as unknown[];
   assert.equal(vals[1], plXml); // raw_response stored
 });
@@ -222,6 +219,81 @@ test('extractReport Balance Sheet: returns correct snapshotId and lineCount', as
   assert.equal(result.lineCount,  5);
   assert.equal(result.reportType, 'BALANCE_SHEET');
 });
+
+for (const sample of [
+  {
+    name: 'October 31, 2026',
+    xml: fixture('bs_ashish_oct2026.xml'),
+    fromDate: '2026-10-01',
+    toDate: '2026-10-31',
+    bankAmount: '-90000.00',
+  },
+  {
+    name: 'November 3, 2026',
+    xml: fixture('bs_ashish_nov2026.xml'),
+    fromDate: '2026-11-01',
+    toDate: '2026-11-03',
+    bankAmount: '-108000.00',
+  },
+]) {
+  test(`extractReport Balance Sheet detail: persists ${sample.name} hierarchy and exact Tally amounts`, async () => {
+    const queries: RecordedQuery[] = [];
+    const query = async (text: string, values?: unknown[]) => {
+      queries.push({ text, values });
+      const rows = text.includes('INSERT INTO companies') ? [{ id: 1 }]
+        : text.includes('INSERT INTO report_snapshots') ? [{ id: 401 }]
+          : [];
+      return { rows, rowCount: rows.length, command: '', oid: 0, fields: [] };
+    };
+    const pool = {
+      query,
+      connect: async () => ({ query, release: () => {} }),
+    } as unknown as Pool;
+    const groupsXml = fixture('chart_groups_live.xml');
+    const sent: string[] = [];
+    const fetchFn: typeof fetch = async (_url, init) => {
+      const request = String(init?.body ?? '');
+      sent.push(request);
+      return new Response(request.includes('<REPORTNAME>Balance Sheet</REPORTNAME>') ? sample.xml : groupsXml, {
+        status: 200,
+      });
+    };
+
+    await extractReport('BALANCE_SHEET', {
+      companyName: COMPANY,
+      period: fromExplicitDates(sample.fromDate, sample.toDate),
+      pool,
+      detail: true,
+      fetchOptions: { fetchFn },
+    });
+
+    const reportLines = queries
+      .filter((q) => q.text.includes('INSERT INTO report_lines'))
+      .map((q) => q.values as unknown[]);
+    const details = queries
+      .filter((q) => q.text.includes('INSERT INTO report_detail_lines'))
+      .map((q) => q.values as unknown[]);
+    const currentAssets = reportLines.find((v) => v[2] === 'Current Assets')!;
+    const bankAccount = details.find((v) => v[4] === 'Bank Accounts')!;
+    const cashGroup = details.find((v) => v[4] === 'Cash-in-Hand')!;
+    const debtors = details.find((v) => v[4] === 'Sundry Debtors')!;
+
+    assert.equal(sent.length, 2);
+    assert.ok(sent[1].includes(`<SVCURRENTCOMPANY>${COMPANY}</SVCURRENTCOMPANY>`));
+    assert.equal(currentAssets[5], sample.name.startsWith('October') ? '-162000.00' : '-228000.00');
+    assert.equal(reportLines.some((v) => v[2] === 'Cash-in-Hand'), false);
+    assert.equal(cashGroup[3], 'Current Assets');
+    assert.equal(cashGroup[2], currentAssets[1]);
+    assert.equal(cashGroup[6], 'BSSUBAMT');
+    assert.equal(cashGroup[7], null);
+    assert.equal(debtors[3], 'Current Assets');
+    assert.equal(bankAccount[3], 'Current Assets');
+    assert.equal(bankAccount[2], currentAssets[1]);
+    assert.equal(bankAccount[6], 'BSSUBAMT');
+    assert.equal(bankAccount[7], sample.bankAmount);
+    assert.equal(bankAccount[8], sample.bankAmount);
+  });
+}
 
 // ── Tally connection failure ───────────────────────────────────────────────────
 
